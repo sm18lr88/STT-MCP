@@ -69,8 +69,13 @@ async def transcribe(
     ctx: Context[ServerSession, ServerContext, Request],
     output_directory: str | None = None,
     formats: list[ArtifactFormat] | None = None,
+    *,
+    word_timestamps: bool = False,
 ) -> TranscriptionResult:
-    """Transcribe local media and return the transcript plus published artifact paths."""
+    """Transcribe local media and return the transcript plus published artifact paths.
+
+    Set word_timestamps to add forced-aligned word timings (Granite backend only).
+    """
     source = await _resolve_path(source_path)
     destination = (
         await _resolve_path(output_directory)
@@ -83,19 +88,25 @@ async def transcribe(
             source_path=source,
             output_directory=destination,
             formats=requested,
+            word_timestamps=word_timestamps,
         )
     )
 
 
 @mcp.tool(structured_output=True)
-async def start_transcription(
+async def start_transcription(  # noqa: PLR0913 - MCP tool parameters are the public schema
     job_id: UUID,
     source_path: str,
     ctx: Context[ServerSession, ServerContext, Request],
     output_directory: str | None = None,
     formats: list[ArtifactFormat] | None = None,
+    *,
+    word_timestamps: bool = False,
 ) -> TranscriptionJobStatus:
-    """Start a process-lifetime transcription job and return immediately."""
+    """Start a process-lifetime transcription job and return immediately.
+
+    Set word_timestamps to add forced-aligned word timings (Granite backend only).
+    """
     source = await _resolve_path(source_path)
     destination = (
         await _resolve_path(output_directory)
@@ -109,6 +120,7 @@ async def start_transcription(
             source_path=source,
             output_directory=destination,
             formats=requested,
+            word_timestamps=word_timestamps,
         ),
     )
 

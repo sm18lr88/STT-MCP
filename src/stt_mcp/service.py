@@ -19,7 +19,13 @@ from stt_mcp.contracts import (
     TranscriptDocument,
     TranscriptSegment,
 )
-from stt_mcp.media import normalize_media
+from stt_mcp.media import NormalizedChunk, normalize_full_audio, normalize_media
+from stt_mcp.word_engine import (
+    AlignmentWindow,
+    WordTimestampEngine,
+    WordTimestampsUnsupportedError,
+)
+from stt_mcp.word_timing import monotonic_segments
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +35,7 @@ class TranscriptionRequest:
     source_path: Path
     output_directory: Path
     formats: tuple[ArtifactFormat, ...]
+    word_timestamps: bool = False
 
 
 class ProgressReporter(Protocol):
@@ -86,53 +93,101 @@ class TranscriptionService:
         request: TranscriptionRequest,
         progress: ProgressReporter | None,
     ) -> TranscriptionResult:
-        if progress is not None:
-            await progress("starting_engine", 0, None, "Starting speech engine")
+        word_engine = self._word_engine(request)
+        await _report(progress, "starting_engine", 0, None, "Starting speech engine")
         await self._engine.start()
-        if progress is not None:
-            await progress("normalizing", 0, None, "Normalizing source media")
+        await _report(progress, "normalizing", 0, None, "Normalizing source media")
         with TemporaryDirectory(prefix="stt-mcp-") as temporary_directory:
+            workspace = Path(temporary_directory)
             chunks = await normalize_media(
                 source_path=request.source_path,
-                output_directory=Path(temporary_directory),
+                output_directory=workspace,
+            )
+            alignment_audio = (
+                await normalize_full_audio(
+                    source_path=request.source_path,
+                    output_path=workspace / "alignment-source.wav",
+                )
+                if word_engine is not None
+                else None
             )
             segment_list: list[TranscriptSegment] = []
-            if progress is not None:
-                await progress("transcribing", 0, len(chunks), "Transcribing audio chunks")
+            await _report(progress, "transcribing", 0, len(chunks), "Transcribing audio chunks")
             for chunk in chunks:
-                segment_list.append(
-                    TranscriptSegment(
-                        index=chunk.index,
-                        start_seconds=chunk.start_seconds,
-                        end_seconds=chunk.end_seconds,
-                        text=await self._engine.transcribe(chunk),
-                    )
+                segment_list.append(await self._segment(chunk, word_engine, alignment_audio))
+                await _report(
+                    progress,
+                    "transcribing",
+                    chunk.index + 1,
+                    len(chunks),
+                    "Transcribing audio chunks",
                 )
-                if progress is not None:
-                    await progress(
-                        "transcribing",
-                        chunk.index + 1,
-                        len(chunks),
-                        "Transcribing audio chunks",
-                    )
-            segments = tuple(segment_list)
         document = TranscriptDocument(
             source_path=request.source_path,
             backend=self._engine.backend,
             duration_seconds=chunks[-1].end_seconds,
-            timing_quality=TimingQuality.COARSE_SOURCE_WINDOW,
-            segments=segments,
+            timing_quality=(
+                TimingQuality.COARSE_SOURCE_WINDOW if word_engine is None else TimingQuality.WORD
+            ),
+            segments=(
+                tuple(segment_list) if word_engine is None else monotonic_segments(segment_list)
+            ),
         )
-        if progress is not None:
-            await progress(
-                "publishing",
-                len(chunks),
-                len(chunks),
-                "Publishing transcript artifacts",
-            )
+        await _report(
+            progress,
+            "publishing",
+            len(chunks),
+            len(chunks),
+            "Publishing transcript artifacts",
+        )
         artifacts = publish_artifacts(
             document=document,
             formats=request.formats,
             output_directory=request.output_directory,
         )
         return TranscriptionResult(document=document, artifacts=artifacts)
+
+    def _word_engine(self, request: TranscriptionRequest) -> WordTimestampEngine | None:
+        if not request.word_timestamps:
+            return None
+        if isinstance(self._engine, WordTimestampEngine):
+            return self._engine
+        raise WordTimestampsUnsupportedError(backend=self._engine.backend)
+
+    async def _segment(
+        self,
+        chunk: NormalizedChunk,
+        word_engine: WordTimestampEngine | None,
+        alignment_audio: Path | None,
+    ) -> TranscriptSegment:
+        if word_engine is None or alignment_audio is None:
+            return TranscriptSegment(
+                index=chunk.index,
+                start_seconds=chunk.start_seconds,
+                end_seconds=chunk.end_seconds,
+                text=await self._engine.transcribe(chunk),
+            )
+        window = AlignmentWindow(
+            audio_path=alignment_audio,
+            start_seconds=chunk.start_seconds,
+            end_seconds=chunk.end_seconds,
+        )
+        transcription = await word_engine.transcribe_words(chunk, window)
+        return TranscriptSegment(
+            index=chunk.index,
+            start_seconds=chunk.start_seconds,
+            end_seconds=chunk.end_seconds,
+            text=transcription.text,
+            words=transcription.words,
+        )
+
+
+async def _report(
+    progress: ProgressReporter | None,
+    phase: str,
+    completed_chunks: int,
+    total_chunks: int | None,
+    message: str,
+) -> None:
+    if progress is not None:
+        await progress(phase, completed_chunks, total_chunks, message)

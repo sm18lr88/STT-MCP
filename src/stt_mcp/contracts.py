@@ -2,9 +2,9 @@
 
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, ClassVar
+from typing import Annotated, ClassVar, Self
 
-from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema
+from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, model_validator
 
 from stt_mcp.backend import Backend
 
@@ -25,6 +25,25 @@ class TimingQuality(StrEnum):
     """Provenance quality of transcript timing information."""
 
     COARSE_SOURCE_WINDOW = "coarse_source_window"
+    WORD = "word"
+
+
+class TranscriptWord(BaseModel):
+    """One whitespace token of segment text with forced-aligned absolute timing."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
+
+    text: str
+    start_seconds: float = Field(ge=0.0)
+    end_seconds: float = Field(ge=0.0)
+
+    @model_validator(mode="after")
+    def validate_order(self) -> Self:
+        """Reject words that end before they start."""
+        if self.end_seconds < self.start_seconds:
+            message = "word end_seconds must not precede start_seconds"
+            raise ValueError(message)
+        return self
 
 
 class TranscriptSegment(BaseModel):
@@ -36,6 +55,7 @@ class TranscriptSegment(BaseModel):
     start_seconds: float = Field(ge=0.0)
     end_seconds: float = Field(gt=0.0)
     text: str
+    words: tuple[TranscriptWord, ...] = ()
 
 
 class TranscriptDocument(BaseModel):

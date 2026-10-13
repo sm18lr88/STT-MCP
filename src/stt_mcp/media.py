@@ -132,43 +132,10 @@ async def normalize_media(
     async_output_directory = anyio.Path(output_directory)
     await async_output_directory.mkdir(parents=True, exist_ok=True)
     output_pattern = output_directory / "chunk-%06d.wav"
-    completed = await anyio.run_process(
-        (
-            "ffmpeg",
-            "-xerror",
-            "-v",
-            "error",
-            "-nostdin",
-            "-i",
-            str(source_path),
-            "-map",
-            "0:a:0",
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-c:a",
-            "pcm_s16le",
-            "-f",
-            "segment",
-            "-segment_time",
-            "30",
-            "-reset_timestamps",
-            "1",
-            str(output_pattern),
-        ),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        creationflags=_creation_flags(),
+    await _decode_pcm16_mono(
+        source_path,
+        ("-f", "segment", "-segment_time", "30", "-reset_timestamps", "1", str(output_pattern)),
     )
-    if completed.returncode != 0:
-        raise MediaToolError(
-            executable="ffmpeg",
-            source_path=source_path,
-            detail=completed.stderr.decode("utf-8", errors="replace").strip(),
-        )
 
     chunk_paths = tuple(
         sorted([Path(path) async for path in async_output_directory.glob("chunk-*.wav")])
@@ -189,6 +156,46 @@ async def normalize_media(
         )
         for chunk_path, window in zip(chunk_paths, windows, strict=True)
     )
+
+
+async def normalize_full_audio(*, source_path: Path, output_path: Path) -> Path:
+    """Decode the whole source into one 16 kHz mono PCM WAV for forced word alignment."""
+    await _decode_pcm16_mono(source_path, (str(output_path),))
+    return output_path
+
+
+async def _decode_pcm16_mono(source_path: Path, output_arguments: tuple[str, ...]) -> None:
+    completed = await anyio.run_process(
+        (
+            "ffmpeg",
+            "-xerror",
+            "-v",
+            "error",
+            "-nostdin",
+            "-i",
+            str(source_path),
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            *output_arguments,
+        ),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+        creationflags=_creation_flags(),
+    )
+    if completed.returncode != 0:
+        raise MediaToolError(
+            executable="ffmpeg",
+            source_path=source_path,
+            detail=completed.stderr.decode("utf-8", errors="replace").strip(),
+        )
 
 
 def _creation_flags() -> int:

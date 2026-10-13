@@ -15,6 +15,7 @@ from anyio.streams.buffered import BufferedByteReceiveStream
 from stt_mcp.backend import Backend
 from stt_mcp.cuda_capacity import ensure_cuda_capacity
 from stt_mcp.model import MODEL_ID, MODEL_REVISION
+from stt_mcp.word_engine import WordTranscription
 from stt_mcp.worker_errors import (
     WORKER_COMMUNICATION_EXCEPTIONS,
     WorkerBusyError,
@@ -22,6 +23,7 @@ from stt_mcp.worker_errors import (
 )
 from stt_mcp.worker_protocol import (
     MAX_LINE_BYTES,
+    AlignmentRequest,
     ErrorEvent,
     InitializeCommand,
     ModelSpec,
@@ -46,6 +48,7 @@ if TYPE_CHECKING:
 
     from stt_mcp.backend import AudioChunk
     from stt_mcp.runtime_policy import RuntimePlan
+    from stt_mcp.word_engine import AlignmentWindow
 
 CREATE_NO_WINDOW: Final = 0x08000000
 
@@ -96,9 +99,26 @@ class WorkerSupervisor:
 
     async def transcribe(self, chunk: AudioChunk) -> str:
         """Transcribe one chunk or reject immediately when already occupied."""
+        return (await self._transcribe_locked(chunk, None)).text
+
+    async def transcribe_words(
+        self, chunk: AudioChunk, window: AlignmentWindow
+    ) -> WordTranscription:
+        """Transcribe one chunk and force-align its words inside the source window."""
+        alignment = AlignmentRequest(
+            audio_path=window.audio_path,
+            start_seconds=window.start_seconds,
+            end_seconds=window.end_seconds,
+        )
+        result = await self._transcribe_locked(chunk, alignment)
+        return WordTranscription(text=result.text, words=result.words)
+
+    async def _transcribe_locked(
+        self, chunk: AudioChunk, alignment: AlignmentRequest | None
+    ) -> ResultEvent:
         self._acquire()
         try:
-            return await self._transcribe_owned(chunk)
+            return await self._transcribe_owned(chunk, alignment)
         except anyio.get_cancelled_exc_class():
             await self._invalidate()
             raise
@@ -111,7 +131,9 @@ class WorkerSupervisor:
         except anyio.WouldBlock:
             raise WorkerBusyError from None
 
-    async def _transcribe_owned(self, chunk: AudioChunk) -> str:
+    async def _transcribe_owned(
+        self, chunk: AudioChunk, alignment: AlignmentRequest | None
+    ) -> ResultEvent:
         try:
             await self._ensure_started()
             pending = PendingRequest(request_id=uuid4(), chunk_index=chunk.index)
@@ -120,21 +142,22 @@ class WorkerSupervisor:
                     request_id=pending.request_id,
                     chunk_index=pending.chunk_index,
                     audio_path=chunk.path,
+                    alignment=alignment,
                 )
             )
-            return await self._text_from_event(await self._receive(), pending)
+            return await self._result_from_event(await self._receive(), pending)
         except WORKER_COMMUNICATION_EXCEPTIONS as error:
             await self._invalidate()
             raise WorkerFailureError(detail=f"worker communication failed: {error}") from error
 
-    async def _text_from_event(
+    async def _result_from_event(
         self,
         event: ReadyEvent | ResultEvent | ErrorEvent | ShutdownCompleteEvent,
         pending: PendingRequest,
-    ) -> str:
+    ) -> ResultEvent:
         if isinstance(event, ResultEvent):
             if event.request_id == pending.request_id and event.chunk_index == pending.chunk_index:
-                return event.text
+                return event
             await self._invalidate()
             raise WorkerFailureError(detail="worker returned an unexpected event")
         if isinstance(event, ErrorEvent):

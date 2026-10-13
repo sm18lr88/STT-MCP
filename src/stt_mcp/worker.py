@@ -6,12 +6,15 @@ import os
 import sys
 from dataclasses import dataclass
 from functools import singledispatchmethod
-from typing import BinaryIO, ClassVar, final
+from typing import TYPE_CHECKING, BinaryIO, ClassVar, final
 
 import torch
 
+from stt_mcp.aligner import WordAligner
+from stt_mcp.aligner_assets import AlignerAssetError, aligner_directory
 from stt_mcp.model import MODEL_ID, MODEL_REVISION, GraniteTranscriber, ModelContractError
 from stt_mcp.worker_protocol import (
+    AlignmentRequest,
     ErrorEvent,
     InitializeCommand,
     ReadyEvent,
@@ -26,26 +29,46 @@ from stt_mcp.worker_protocol import (
     encode_message,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from stt_mcp.contracts import TranscriptWord
+
 
 @dataclass(frozen=True, slots=True)
 class _TranscriptionFailure:
     code: WorkerErrorCode
-    error: RuntimeError | ModelContractError
+    error: Exception
     worker_reusable: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _ChunkOutput:
+    text: str
+    words: tuple[TranscriptWord, ...] = ()
 
 
 @final
 class _WorkerSession:
     """Mutable protocol state for one worker process."""
 
-    __slots__: ClassVar[tuple[str, ...]] = ("_output_stream", "_transcriber")
+    __slots__: ClassVar[tuple[str, ...]] = (
+        "_aligner",
+        "_device",
+        "_output_stream",
+        "_transcriber",
+    )
 
     _output_stream: BinaryIO
     _transcriber: GraniteTranscriber | None
+    _aligner: WordAligner | None
+    _device: str
 
     def __init__(self, output_stream: BinaryIO) -> None:
         self._output_stream = output_stream
         self._transcriber = None
+        self._aligner = None
+        self._device = "cuda"
 
     def run(self, input_stream: BinaryIO) -> None:
         for line in input_stream:
@@ -93,6 +116,7 @@ class _WorkerSession:
                 )
             )
             return False
+        self._device = command.runtime.device
         self._emit(
             ReadyEvent(
                 worker_pid=os.getpid(),
@@ -115,25 +139,47 @@ class _WorkerSession:
                 )
             )
             return False
-        result = _transcription_result(transcriber, command)
+        result = _guarded(lambda: _ChunkOutput(text=transcriber.transcribe(command.audio_path)))
+        if isinstance(result, _ChunkOutput) and command.alignment is not None:
+            result = self._aligned(result.text, command.alignment)
         return self._emit_transcription_result(result, command)
+
+    def _aligned(
+        self, text: str, request: AlignmentRequest
+    ) -> _ChunkOutput | _TranscriptionFailure:
+        def align() -> _ChunkOutput:
+            words = self._loaded_aligner().align(
+                audio_path=request.audio_path,
+                start_seconds=request.start_seconds,
+                end_seconds=request.end_seconds,
+                text=text,
+            )
+            return _ChunkOutput(text=text, words=words)
+
+        return _guarded(align)
+
+    def _loaded_aligner(self) -> WordAligner:
+        if self._aligner is None:
+            self._aligner = WordAligner.load(directory=aligner_directory(), device=self._device)
+        return self._aligner
 
     @singledispatchmethod
     def _emit_transcription_result(
         self,
-        result: str | _TranscriptionFailure,
+        result: _ChunkOutput | _TranscriptionFailure,
         _command: TranscribeCommand,
     ) -> bool:
         detail = f"unsupported transcription result: {type(result).__name__}"
         raise WorkerProtocolError(detail=detail)
 
     @_emit_transcription_result.register
-    def emit_text(self, text: str, command: TranscribeCommand) -> bool:
+    def emit_output(self, output: _ChunkOutput, command: TranscribeCommand) -> bool:
         self._emit(
             ResultEvent(
                 request_id=command.request_id,
                 chunk_index=command.chunk_index,
-                text=text,
+                text=output.text,
+                words=output.words,
             )
         )
         return True
@@ -172,12 +218,15 @@ def run_worker(input_stream: BinaryIO, output_stream: BinaryIO) -> None:
     _WorkerSession(output_stream).run(input_stream)
 
 
-def _transcription_result(
-    transcriber: GraniteTranscriber,
-    command: TranscribeCommand,
-) -> str | _TranscriptionFailure:
+def _guarded(operation: Callable[[], _ChunkOutput]) -> _ChunkOutput | _TranscriptionFailure:
     try:
-        return transcriber.transcribe(command.audio_path)
+        return operation()
+    except AlignerAssetError as error:
+        return _TranscriptionFailure(
+            code=WorkerErrorCode.ALIGNMENT_UNAVAILABLE,
+            error=error,
+            worker_reusable=True,
+        )
     except torch.OutOfMemoryError as error:
         return _TranscriptionFailure(
             code=WorkerErrorCode.CUDA_OUT_OF_MEMORY,

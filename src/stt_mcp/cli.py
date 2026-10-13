@@ -36,30 +36,34 @@ def transcribe(
     source: Annotated[Path, typer.Argument(exists=True, dir_okay=False, readable=True)],
     output_directory: Annotated[Path | None, typer.Option("--output", "-o")] = None,
     formats: Annotated[list[ArtifactFormat] | None, typer.Option("--format", "-f")] = None,
+    *,
+    word_timestamps: Annotated[
+        bool,
+        typer.Option("--word-timestamps"),
+    ] = False,
 ) -> None:
-    """Transcribe one local audio or video file."""
+    """Transcribe one local audio or video file.
+
+    --word-timestamps adds forced-aligned word timings (Granite backend with aligner weights).
+    """
     destination = output_directory or source.parent
     requested = tuple(formats) if formats is not None else tuple(ArtifactFormat)
-    result = anyio.run(_transcribe, source.resolve(), destination.resolve(), requested)
+    request = TranscriptionRequest(
+        source_path=source.resolve(),
+        output_directory=destination.resolve(),
+        formats=requested,
+        word_timestamps=word_timestamps,
+    )
+    result = anyio.run(_transcribe, request)
     console.print(result.document.text)
     for artifact in result.artifacts:
         console.print(f"{artifact.format.value}: {artifact.path}")
 
 
-async def _transcribe(
-    source: Path,
-    output_directory: Path,
-    formats: tuple[ArtifactFormat, ...],
-) -> TranscriptionResult:
+async def _transcribe(request: TranscriptionRequest) -> TranscriptionResult:
     engine = create_configured_engine()
     try:
-        return await TranscriptionService(engine).transcribe(
-            TranscriptionRequest(
-                source_path=source,
-                output_directory=output_directory,
-                formats=formats,
-            )
-        )
+        return await TranscriptionService(engine).transcribe(request)
     finally:
         await engine.aclose()
 

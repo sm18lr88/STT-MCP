@@ -273,6 +273,32 @@ uv run hf cache verify ibm-granite/granite-speech-4.1-2b-nar --revision 99a4df90
 `GraniteTranscriber.load()` uses `trust_remote_code=True`. Review Python files and upstream diffs
 before changing the revision. Never replace the commit with `main`, a branch, or an unreviewed tag.
 
+### Optional: word-aligner weights for `--word-timestamps`
+
+Word timestamps are opt-in and Granite-only. They force-align each transcribed word with the
+torchaudio `WAV2VEC2_ASR_BASE_960H` CTC model on the same CUDA device. STT-MCP pins:
+
+```text
+url=https://download.pytorch.org/torchaudio/models/wav2vec2_fairseq_base_ls960_asr_ls960.pth
+file=wav2vec2_fairseq_base_ls960_asr_ls960.pth
+size=377664473 bytes
+SHA-256=488fd4f16de84438ffc945334278c1b9fb9b7159a806c1080b16111a958c945d
+```
+
+Download and verify them explicitly:
+
+```console
+uv run stt-mcp setup aligner
+```
+
+The command prints the verified path. The default directory is `%LOCALAPPDATA%\stt-mcp\aligner` on
+Windows and `${XDG_DATA_HOME:-~/.local/share}/stt-mcp/aligner` on POSIX; `--directory` or the
+`STT_MCP_ALIGNER_DIR` environment variable selects another directory, and CLI and MCP processes
+honor the same variable. A staged download is published only after its SHA-256 matches. At runtime
+the worker verifies the checksum before loading and never downloads: a missing or altered file
+fails the request with an `alignment_unavailable` error that names this command. The weights are
+loaded with `weights_only=True`. Review the torchaudio model license before redistributing them.
+
 ## 6. Run static and default test gates
 
 Contributors should install the Granite extra because the complete test suite covers both engines:
@@ -326,6 +352,9 @@ uv run stt-mcp transcribe $Media --output ".artifacts\cli-smoke" --format json -
 
 Inspect the JSON for the confirmed backend and useful recognition. Verify that the CLI published
 JSON, SRT, and VTT. Timing remains coarse 30-second source-window timing.
+
+With Granite and the aligner weights installed, repeat the smoke test with `--word-timestamps` and
+confirm that `timing_quality` is `word` and every segment lists monotonic `words`.
 
 ### FastMCP acceptance
 

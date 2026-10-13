@@ -7,6 +7,12 @@ from typing import Annotated
 
 import typer
 
+from stt_mcp.aligner_assets import (
+    AlignerAssetError,
+    aligner_directory,
+    download_aligner_asset,
+    verify_aligner_asset,
+)
 from stt_mcp.backend import Backend, ParakeetDevice
 from stt_mcp.configuration import (
     ParakeetSettings,
@@ -59,3 +65,16 @@ def configure_command(
     destination = config_path or runtime_config_path()
     save_runtime_config(config, destination)
     typer.echo(str(destination))
+
+
+@setup_app.command("aligner")
+def aligner_command(
+    directory: Annotated[Path | None, typer.Option()] = None,
+) -> None:
+    """Download and verify the pinned word-aligner weights used by --word-timestamps."""
+    destination = directory or aligner_directory()
+    try:
+        path = verify_aligner_asset(destination)
+    except AlignerAssetError:
+        path = download_aligner_asset(destination)
+    typer.echo(str(path))

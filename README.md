@@ -99,6 +99,22 @@ uv run stt-mcp transcribe "/path/to/media.mp4" --output "/path/to/transcripts" -
 JSON output includes the effective `backend`. Subtitle timing is coarse 30-second source-window
 timing, so both backends behave the same way.
 
+### Word timestamps (Granite only, opt-in)
+
+Add `--word-timestamps` to force-align every word against the source audio:
+
+```console
+uv run stt-mcp setup aligner
+uv run stt-mcp transcribe "/path/to/media.mp4" --word-timestamps
+```
+
+Each JSON segment then carries `words` (`text`, `start_seconds`, `end_seconds`, absolute and
+monotonic, one per whitespace token of the segment text), `timing_quality` becomes `word`, and
+SRT/VTT cues span the first to the last word of each segment. `setup aligner` downloads the pinned
+torchaudio `WAV2VEC2_ASR_BASE_960H` weights once and verifies their SHA-256; runtime never
+downloads them and fails with a clear error if they are missing or altered. Parakeet rejects the
+option with a typed error instead of inventing word times.
+
 ## Use as an MCP server
 
 Register a supported client, then restart it:
@@ -120,14 +136,16 @@ The server exposes:
 transcribe(
   source_path: string,
   output_directory?: string,
-  formats?: ("txt" | "md" | "json" | "srt" | "vtt")[]
+  formats?: ("txt" | "md" | "json" | "srt" | "vtt")[],
+  word_timestamps?: boolean = false
 )
 
 start_transcription(
   job_id: UUID,
   source_path: string,
   output_directory?: string,
-  formats?: ("txt" | "md" | "json" | "srt" | "vtt")[]
+  formats?: ("txt" | "md" | "json" | "srt" | "vtt")[],
+  word_timestamps?: boolean = false
 )
 
 get_transcription_status(job_id: UUID)
@@ -148,7 +166,7 @@ during the server process lifetime.
 - Explicit Granite remains fail-closed under its CUDA/NVML safety policy.
 - Cancellation closes the active Parakeet process or invalidates the Granite worker.
 - Artifacts are atomically published, so failed requests do not leave partial output.
-- Runtime code never downloads Parakeet assets.
+- Runtime code never downloads Parakeet assets or the word-aligner weights.
 - Granite loads only when selected; Parakeet-only imports do not load Torch, Transformers, or NVML.
 
 ## Contributor and backend verification

@@ -8,6 +8,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+from stt_mcp.contracts import TranscriptWord
 from stt_mcp.runtime_policy import AttentionImplementation
 
 MAX_LINE_BYTES: Final = 1_048_576
@@ -46,13 +47,24 @@ class InitializeCommand(_WireModel):
     runtime: RuntimeSpec
 
 
+class AlignmentRequest(BaseModel):
+    """Source-time window of the full normalized WAV used for forced word alignment."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
+
+    audio_path: Path
+    start_seconds: float = Field(ge=0.0)
+    end_seconds: float = Field(gt=0.0)
+
+
 class TranscribeCommand(_WireModel):
-    """Request transcription of one normalized audio chunk."""
+    """Request transcription of one normalized audio chunk, optionally with word timing."""
 
     type: Literal["transcribe"] = "transcribe"
     request_id: UUID
     chunk_index: int
     audio_path: Path
+    alignment: AlignmentRequest | None = None
 
 
 class ShutdownCommand(_WireModel):
@@ -77,6 +89,7 @@ class ResultEvent(_WireModel):
     request_id: UUID
     chunk_index: int
     text: str
+    words: tuple[TranscriptWord, ...] = ()
 
 
 class WorkerErrorCode(StrEnum):
@@ -86,6 +99,7 @@ class WorkerErrorCode(StrEnum):
     INFERENCE_FAILED = "inference_failed"
     INVALID_AUDIO = "invalid_audio"
     CUDA_OUT_OF_MEMORY = "cuda_out_of_memory"
+    ALIGNMENT_UNAVAILABLE = "alignment_unavailable"
 
 
 class ErrorEvent(_WireModel):
