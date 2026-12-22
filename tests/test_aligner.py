@@ -50,8 +50,6 @@ def _write_silence(path: Path, seconds: float) -> Path:
     return path
 
 
-# torchaudio 2.9.1 (pinned) warns that forced_align is deprecated; behavior is what we test.
-@pytest.mark.filterwarnings("ignore:torchaudio\\.functional.*deprecated:UserWarning")
 def test_aligner_maps_forced_alignment_frames_to_absolute_word_times(tmp_path: Path) -> None:
     # Given: a 1 s file, so the padded window is clipped to [0, 1] s at 0.02 s per frame.
     audio = _write_silence(tmp_path / "source.wav", 1.0)

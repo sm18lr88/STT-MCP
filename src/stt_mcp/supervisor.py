@@ -6,21 +6,19 @@ import os
 import subprocess
 import sys
 from contextlib import suppress
-from typing import TYPE_CHECKING, ClassVar, Final, final
+from tempfile import TemporaryFile
+from typing import IO, TYPE_CHECKING, ClassVar, Final, final
 from uuid import uuid4
 
 import anyio
 from anyio.streams.buffered import BufferedByteReceiveStream
 
-from stt_mcp.backend import Backend
+from stt_mcp.backend import Backend, TranscriptionBusyError
 from stt_mcp.cuda_capacity import ensure_cuda_capacity
-from stt_mcp.model import MODEL_ID, MODEL_REVISION
+from stt_mcp.platform_support import HIDDEN_WINDOW_FLAGS
+from stt_mcp.runtime_policy import MODEL_ID, MODEL_REVISION
 from stt_mcp.word_engine import WordTranscription
-from stt_mcp.worker_errors import (
-    WORKER_COMMUNICATION_EXCEPTIONS,
-    WorkerBusyError,
-    WorkerFailureError,
-)
+from stt_mcp.worker_errors import WORKER_COMMUNICATION_EXCEPTIONS, WorkerFailureError
 from stt_mcp.worker_protocol import (
     MAX_LINE_BYTES,
     AlignmentRequest,
@@ -32,25 +30,22 @@ from stt_mcp.worker_protocol import (
     ResultEvent,
     RuntimeSpec,
     ShutdownCommand,
-    ShutdownCompleteEvent,
     TranscribeCommand,
     WorkerCommand,
-    WorkerProtocolError,
+    WorkerEvent,
     decode_event,
     encode_message,
 )
 from stt_mcp.worker_state import OpenWorker, PendingRequest
 
-__all__ = ["WorkerBusyError", "WorkerFailureError", "WorkerSupervisor"]
-
 if TYPE_CHECKING:
-    from anyio.abc import ByteReceiveStream, Process
+    from anyio.abc import Process
 
     from stt_mcp.backend import AudioChunk
-    from stt_mcp.runtime_policy import RuntimePlan
     from stt_mcp.word_engine import AlignmentWindow
 
-CREATE_NO_WINDOW: Final = 0x08000000
+WORKER_COMMAND: Final = (sys.executable, "-m", "stt_mcp.worker")
+STDERR_TAIL_BYTES: Final = 4096
 
 
 @final
@@ -61,18 +56,15 @@ class WorkerSupervisor:
         "_lock",
         "_process",
         "_reader",
-        "_runtime",
         "_stderr",
     )
 
     _lock: anyio.Lock
     _process: Process | None
     _reader: BufferedByteReceiveStream | None
-    _runtime: RuntimePlan
-    _stderr: ByteReceiveStream | None
+    _stderr: IO[bytes] | None
 
-    def __init__(self, runtime: RuntimePlan) -> None:
-        self._runtime = runtime
+    def __init__(self) -> None:
         self._lock = anyio.Lock()
         self._process = None
         self._reader = None
@@ -87,13 +79,10 @@ class WorkerSupervisor:
         """Lazily initialize the worker before source preprocessing begins."""
         self._acquire()
         try:
-            try:
-                await self._ensure_started()
-            except WORKER_COMMUNICATION_EXCEPTIONS as error:
-                await self._invalidate()
-                raise WorkerFailureError(
-                    detail=f"worker communication failed: {error}"
-                ) from error
+            await self._ensure_started()
+        except WORKER_COMMUNICATION_EXCEPTIONS as error:
+            await self._invalidate()
+            raise WorkerFailureError(detail=f"worker communication failed: {error}") from error
         finally:
             self._lock.release()
 
@@ -129,7 +118,7 @@ class WorkerSupervisor:
         try:
             self._lock.acquire_nowait()
         except anyio.WouldBlock:
-            raise WorkerBusyError from None
+            raise TranscriptionBusyError from None
 
     async def _transcribe_owned(
         self, chunk: AudioChunk, alignment: AlignmentRequest | None
@@ -150,20 +139,17 @@ class WorkerSupervisor:
             await self._invalidate()
             raise WorkerFailureError(detail=f"worker communication failed: {error}") from error
 
-    async def _result_from_event(
-        self,
-        event: ReadyEvent | ResultEvent | ErrorEvent | ShutdownCompleteEvent,
-        pending: PendingRequest,
-    ) -> ResultEvent:
-        if isinstance(event, ResultEvent):
-            if event.request_id == pending.request_id and event.chunk_index == pending.chunk_index:
-                return event
-            await self._invalidate()
-            raise WorkerFailureError(detail="worker returned an unexpected event")
+    async def _result_from_event(self, event: WorkerEvent, pending: PendingRequest) -> ResultEvent:
         if isinstance(event, ErrorEvent):
             if not event.worker_reusable:
                 await self._invalidate()
             raise WorkerFailureError(detail=event.message)
+        if (
+            isinstance(event, ResultEvent)
+            and event.request_id == pending.request_id
+            and event.chunk_index == pending.chunk_index
+        ):
+            return event
         await self._invalidate()
         raise WorkerFailureError(detail="worker returned an unexpected event")
 
@@ -173,17 +159,12 @@ class WorkerSupervisor:
             if self._process is None:
                 return
             try:
-                with anyio.move_on_after(5, shield=True):
+                with (
+                    suppress(*WORKER_COMMUNICATION_EXCEPTIONS, WorkerFailureError),
+                    anyio.move_on_after(5, shield=True),
+                ):
                     await self._send(ShutdownCommand())
                     _ = await self._receive()
-            except (
-                anyio.BrokenResourceError,
-                anyio.ClosedResourceError,
-                ConnectionResetError,
-                WorkerFailureError,
-                WorkerProtocolError,
-            ):
-                return
             finally:
                 await self._invalidate()
 
@@ -195,12 +176,15 @@ class WorkerSupervisor:
         self._process = opened.process
         self._reader = BufferedByteReceiveStream(opened.stdout)
         self._stderr = opened.stderr
-        runtime = RuntimeSpec(device="cuda", attention=self._runtime.attention)
-        model = ModelSpec(model_id=MODEL_ID, revision=MODEL_REVISION)
         initialized = False
         try:
-            await self._send(InitializeCommand(model=model, runtime=runtime))
-            await self._confirm_started(await self._receive())
+            await self._send(
+                InitializeCommand(
+                    model=ModelSpec(model_id=MODEL_ID, revision=MODEL_REVISION),
+                    runtime=RuntimeSpec(device="cuda"),
+                )
+            )
+            _confirm_started(await self._receive())
             initialized = True
         finally:
             if not initialized:
@@ -209,32 +193,28 @@ class WorkerSupervisor:
     async def _open_process(self) -> OpenWorker:
         environment = dict(os.environ)
         environment["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+        environment["HF_HUB_OFFLINE"] = "1"
         environment["TRANSFORMERS_VERBOSITY"] = "error"
-        process = await anyio.open_process(
-            (sys.executable, "-m", "stt_mcp.worker"),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=environment,
-            creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-        )
-        if process.stdin is None or process.stdout is None or process.stderr is None:
+        # A file, not a pipe: nobody reads stderr while the worker runs, and a full pipe blocks it.
+        stderr = TemporaryFile()  # noqa: SIM115 - closed when the worker is invalidated
+        try:
+            process = await anyio.open_process(
+                WORKER_COMMAND,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr,
+                env=environment,
+                creationflags=HIDDEN_WINDOW_FLAGS,
+            )
+        except BaseException:
+            stderr.close()
+            raise
+        if process.stdout is None:
             process.kill()
             _ = await process.wait()
-            raise WorkerFailureError(detail="worker stdio pipes were not created")
-        return OpenWorker(process=process, stdout=process.stdout, stderr=process.stderr)
-
-    async def _confirm_started(
-        self,
-        event: ReadyEvent | ResultEvent | ErrorEvent | ShutdownCompleteEvent,
-    ) -> None:
-        if isinstance(event, ReadyEvent):
-            return
-        if isinstance(event, ErrorEvent):
-            await self._invalidate()
-            raise WorkerFailureError(detail=event.message)
-        await self._invalidate()
-        raise WorkerFailureError(detail="worker did not confirm initialization")
+            stderr.close()
+            raise WorkerFailureError(detail="worker stdout pipe was not created")
+        return OpenWorker(process=process, stdout=process.stdout, stderr=stderr)
 
     async def _send(self, command: WorkerCommand) -> None:
         process = self._process
@@ -242,7 +222,7 @@ class WorkerSupervisor:
             raise WorkerFailureError(detail="worker is not running")
         await process.stdin.send(encode_message(command))
 
-    async def _receive(self) -> ReadyEvent | ResultEvent | ErrorEvent | ShutdownCompleteEvent:
+    async def _receive(self) -> WorkerEvent:
         if self._reader is None:
             raise WorkerFailureError(detail="worker output is unavailable")
         try:
@@ -257,36 +237,18 @@ class WorkerSupervisor:
 
     async def _closed_worker_detail(self) -> str:
         process = self._process
-        stderr = self._stderr
         if process is None:
             return "worker stdout closed unexpectedly"
         try:
             returncode = await process.wait()
-            message = await self._stderr_tail(stderr)
+            message = _tail(self._stderr)
             suffix = f": {message}" if message else ""
             return f"worker exited with code {returncode}{suffix}"
         finally:
             await self._invalidate()
 
-    async def _stderr_tail(self, stderr: ByteReceiveStream | None) -> str:
-        chunks: list[bytes] = []
-        if stderr is not None:
-            while True:
-                try:
-                    chunks.append(await stderr.receive())
-                except anyio.EndOfStream:
-                    break
-        return b"".join(chunks)[-4096:].decode("utf-8", errors="replace").strip()
-
-    def _clear_process(self) -> Process | None:
-        process = self._process
-        self._process = None
-        self._reader = None
-        self._stderr = None
-        return process
-
     async def _invalidate(self) -> None:
-        process = self._process
+        process, stderr = self._process, self._stderr
         if process is None:
             return
         with anyio.CancelScope(shield=True):
@@ -297,5 +259,24 @@ class WorkerSupervisor:
                 _ = await process.wait()
                 await process.aclose()
             finally:
+                if stderr is not None:
+                    stderr.close()
                 if self._process is process:
-                    _ = self._clear_process()
+                    self._process = None
+                    self._reader = None
+                    self._stderr = None
+
+
+def _confirm_started(event: WorkerEvent) -> None:
+    if isinstance(event, ErrorEvent):
+        raise WorkerFailureError(detail=event.message)
+    if not isinstance(event, ReadyEvent):
+        raise WorkerFailureError(detail="worker did not confirm initialization")
+
+
+def _tail(stderr: IO[bytes] | None) -> str:
+    if stderr is None:
+        return ""
+    size = stderr.seek(0, os.SEEK_END)
+    _ = stderr.seek(max(0, size - STDERR_TAIL_BYTES))
+    return stderr.read().decode("utf-8", errors="replace").strip()

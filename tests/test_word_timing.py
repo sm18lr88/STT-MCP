@@ -129,7 +129,8 @@ def test_fill_gaps_interpolates_and_caps_each_token_at_half_a_second() -> None:
 def test_make_monotonic_clamps_overlaps_and_zero_durations() -> None:
     ordered, floor = make_monotonic([(1.0, 2.0), (1.5, 1.5), (0.5, 3.0)], floor=1.2)
 
-    assert ordered == pytest.approx([(1.2, 2.0), (2.0, 2.001), (2.001, 3.0)])
+    bounds = [bound for span in ordered for bound in span]
+    assert bounds == pytest.approx([1.2, 2.0, 2.0, 2.001, 2.001, 3.0])
     assert floor == 3.0
 
 

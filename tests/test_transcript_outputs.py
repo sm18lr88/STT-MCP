@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from stt_mcp.artifacts import publish_artifacts
+import pytest
+
+from stt_mcp.artifacts import ArtifactPublishError, publish_artifacts
 from stt_mcp.backend import Backend
 from stt_mcp.contracts import (
     ArtifactFormat,
@@ -11,7 +13,7 @@ from stt_mcp.contracts import (
     TranscriptJsonPayload,
     TranscriptSegment,
 )
-from stt_mcp.transcript import plan_source_windows, render_transcript
+from stt_mcp.transcript import render_transcript
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -29,21 +31,6 @@ def _document(source_path: Path) -> TranscriptDocument:
             TranscriptSegment(index=2, start_seconds=60.0, end_seconds=65.0, text="Third"),
         ),
     )
-
-
-def test_plan_source_windows_clamps_final_window_to_media_duration() -> None:
-    # Given
-    duration_seconds = 65.0
-
-    # When
-    windows = plan_source_windows(duration_seconds=duration_seconds)
-
-    # Then
-    assert [(window.start_seconds, window.end_seconds) for window in windows] == [
-        (0.0, 30.0),
-        (30.0, 60.0),
-        (60.0, 65.0),
-    ]
 
 
 def test_json_output_declares_coarse_timing_quality(tmp_path: Path) -> None:
@@ -105,6 +92,18 @@ def test_vtt_output_contains_timing_disclaimer(tmp_path: Path) -> None:
 
     # Then
     assert rendered.startswith("WEBVTT\n\nNOTE Timing is coarse")
+
+
+def test_publish_artifacts_names_an_unusable_output_directory(tmp_path: Path) -> None:
+    occupied = tmp_path / "occupied"
+    occupied.touch()
+
+    with pytest.raises(ArtifactPublishError, match="occupied"):
+        _ = publish_artifacts(
+            document=_document(tmp_path / "source.mp4"),
+            formats=(ArtifactFormat.TEXT,),
+            output_directory=occupied,
+        )
 
 
 def test_publish_artifacts_atomically_replaces_files_without_staging_leaks(

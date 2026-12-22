@@ -8,37 +8,30 @@ from typing import Final, override
 
 import pynvml
 
-GIBIBYTE: Final = 1024**3
-MINIMUM_FREE_BYTES: Final = 8 * GIBIBYTE
+from stt_mcp.errors import SttMcpError
+from stt_mcp.runtime_policy import GIBIBYTE, MINIMUM_FREE_VRAM_BYTES
+
 CUDA_DEVICE_INDEX: Final = 0
 
 
-@dataclass(frozen=True, slots=True)
-class CudaMemoryStatus:
-    """NVML-reported global memory available on the CUDA device."""
-
-    total_bytes: int
-    free_bytes: int
-
-
-@dataclass(frozen=True, slots=True)
-class CudaCapacityError(Exception):
+@dataclass(eq=False)
+class CudaCapacityError(SttMcpError):
     """Raised when another workload leaves too little memory for model startup."""
 
-    status: CudaMemoryStatus
+    free_bytes: int
 
     @override
     def __str__(self) -> str:
-        available_gib = self.status.free_bytes / GIBIBYTE
-        required_gib = MINIMUM_FREE_BYTES / GIBIBYTE
+        available_gib = self.free_bytes / GIBIBYTE
+        required_gib = MINIMUM_FREE_VRAM_BYTES / GIBIBYTE
         return (
             f"CUDA device 0 has {available_gib:.1f} GiB free; STT-MCP enforces an "
             f"{required_gib:.1f} GiB startup safety floor. Pause other GPU workloads and try again."
         )
 
 
-@dataclass(frozen=True, slots=True)
-class CudaInspectionError(Exception):
+@dataclass(eq=False)
+class CudaInspectionError(SttMcpError):
     """Raised when NVML cannot inspect the required CUDA device."""
 
     detail: str
@@ -48,8 +41,8 @@ class CudaInspectionError(Exception):
         return f"could not inspect CUDA device 0 with NVML: {self.detail}"
 
 
-@dataclass(frozen=True, slots=True)
-class CudaDeviceSelectionError(Exception):
+@dataclass(eq=False)
+class CudaDeviceSelectionError(SttMcpError):
     """Raised when CUDA and NVML device identities cannot be matched safely."""
 
     device_count: int
@@ -73,7 +66,18 @@ def require_unambiguous_cuda_device(*, device_count: int, visible_devices: str |
         )
 
 
-def inspect_cuda_memory() -> CudaMemoryStatus:
+def require_cuda_capacity(free_bytes: int) -> None:
+    """Reject model startup when global free memory is below the observed safe floor."""
+    if free_bytes < MINIMUM_FREE_VRAM_BYTES:
+        raise CudaCapacityError(free_bytes=free_bytes)
+
+
+def ensure_cuda_capacity() -> None:
+    """Require exactly one CUDA device with sufficient model-startup headroom."""
+    require_cuda_capacity(_free_cuda_bytes())
+
+
+def _free_cuda_bytes() -> int:
     """Read global device memory through NVML rather than a process-local allocator."""
     initialized = False
     try:
@@ -84,21 +88,9 @@ def inspect_cuda_memory() -> CudaMemoryStatus:
             visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
         )
         handle = pynvml.nvmlDeviceGetHandleByIndex(CUDA_DEVICE_INDEX)
-        memory = pynvml.nvmlDeviceGetMemoryInfo(handle)
-        return CudaMemoryStatus(total_bytes=memory.total, free_bytes=memory.free)
+        return pynvml.nvmlDeviceGetMemoryInfo(handle).free
     except pynvml.NVMLError as error:
         raise CudaInspectionError(detail=str(error)) from error
     finally:
         if initialized:
             pynvml.nvmlShutdown()
-
-
-def require_cuda_capacity(status: CudaMemoryStatus) -> None:
-    """Reject model startup when global free memory is below the observed safe floor."""
-    if status.free_bytes < MINIMUM_FREE_BYTES:
-        raise CudaCapacityError(status=status)
-
-
-def ensure_cuda_capacity() -> None:
-    """Inspect the CUDA device and require sufficient model-startup headroom."""
-    require_cuda_capacity(inspect_cuda_memory())

@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, override, runtime_checkable
 
+from stt_mcp.errors import SttMcpError
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -12,8 +14,8 @@ if TYPE_CHECKING:
     from stt_mcp.contracts import TranscriptWord
 
 
-@dataclass(frozen=True, slots=True)
-class WordTimestampsUnsupportedError(Exception):
+@dataclass(eq=False)
+class WordTimestampsUnsupportedError(SttMcpError):
     """Raised when word timestamps are requested from a backend that cannot align."""
 
     backend: Backend

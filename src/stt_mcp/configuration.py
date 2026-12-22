@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -13,6 +12,8 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from stt_mcp.backend import Backend, ParakeetDevice
+from stt_mcp.errors import SttMcpError
+from stt_mcp.platform_support import user_directory
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -27,8 +28,8 @@ INVALID_BACKEND_SETTINGS_DETAIL: Final[Mapping[Backend, str]] = MappingProxyType
 )
 
 
-@dataclass(frozen=True, slots=True)
-class ConfigNotFoundError(Exception):
+@dataclass(eq=False)
+class ConfigNotFoundError(SttMcpError):
     """Raised when no persisted runtime configuration exists."""
 
     path: Path
@@ -64,44 +65,11 @@ class RuntimeConfig(BaseModel):
             return self
         raise ValueError(INVALID_BACKEND_SETTINGS_DETAIL[self.backend])
 
-    def required_parakeet_settings(self) -> ParakeetSettings:
-        """Return settings guaranteed by a validated Parakeet selection."""
-        if self.parakeet is None:
-            raise ConfigurationInvariantError(
-                detail="validated Parakeet configuration has no Parakeet settings"
-            )
-        return self.parakeet
-
-
-@dataclass(frozen=True, slots=True)
-class ConfigurationInvariantError(Exception):
-    """Raised when validated configuration violates an internal invariant."""
-
-    detail: str
-
-    @override
-    def __str__(self) -> str:
-        return self.detail
-
 
 def default_config_path() -> Path:
     """Return the per-user STT-MCP configuration path."""
-    if sys.platform == "win32":
-        root = _absolute_environment_path(
-            "LOCALAPPDATA",
-            fallback=Path.home() / "AppData" / "Local",
-        )
-    else:
-        root = _absolute_environment_path("XDG_CONFIG_HOME", fallback=Path.home() / ".config")
-    return root / "stt-mcp" / CONFIG_FILENAME
-
-
-def _absolute_environment_path(name: str, *, fallback: Path) -> Path:
-    configured = os.environ.get(name)
-    if not configured:
-        return fallback
-    candidate = Path(configured)
-    return candidate if candidate.is_absolute() else fallback
+    directory = user_directory(xdg_variable="XDG_CONFIG_HOME", posix_fallback=Path(".config"))
+    return directory / CONFIG_FILENAME
 
 
 def runtime_config_path() -> Path:

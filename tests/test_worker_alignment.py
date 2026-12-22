@@ -7,8 +7,8 @@ from uuid import UUID
 from stt_mcp.aligner import WordAligner
 from stt_mcp.aligner_assets import AlignerAssetError
 from stt_mcp.contracts import TranscriptWord
-from stt_mcp.model import MODEL_ID, MODEL_REVISION, GraniteTranscriber
-from stt_mcp.runtime_policy import AttentionImplementation
+from stt_mcp.model import GraniteTranscriber
+from stt_mcp.runtime_policy import MODEL_ID, MODEL_REVISION
 from stt_mcp.worker import run_worker
 from stt_mcp.worker_protocol import (
     AlignmentRequest,
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 INITIALIZE_COMMAND = InitializeCommand(
     model=ModelSpec(model_id=MODEL_ID, revision=MODEL_REVISION),
-    runtime=RuntimeSpec(device="cuda", attention=AttentionImplementation.SDPA),
+    runtime=RuntimeSpec(device="cuda"),
 )
 
 
@@ -53,8 +53,8 @@ def _command(tmp_path: Path, index: int, *, aligned: bool) -> TranscribeCommand:
 def _run(monkeypatch: pytest.MonkeyPatch, commands: list[TranscribeCommand]) -> list[WorkerEvent]:
     transcriber = object.__new__(GraniteTranscriber)
 
-    def fake_load(*, device: str, attention: AttentionImplementation) -> GraniteTranscriber:
-        _ = (device, attention)
+    def fake_load(*, device: str) -> GraniteTranscriber:
+        _ = device
         return transcriber
 
     def fake_transcribe(_transcriber: GraniteTranscriber, audio_path: Path) -> str:

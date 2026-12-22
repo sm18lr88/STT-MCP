@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import platform as host_platform
 import shutil
 import subprocess
@@ -14,11 +13,11 @@ from typing import ClassVar, Final
 from pydantic import BaseModel, ConfigDict
 
 from stt_mcp.backend import Backend, ParakeetDevice
+from stt_mcp.platform_support import HIDDEN_WINDOW_FLAGS
+from stt_mcp.runtime_policy import MINIMUM_FREE_VRAM_BYTES, supports_granite
 
-GRANITE_FREE_VRAM_FLOOR_BYTES: Final = 8 * 1024**3
 MEBIBYTE_BYTES: Final = 1024**2
 NVIDIA_SMI_TIMEOUT_SECONDS: Final = 10.0
-WINDOWS_CREATE_NO_WINDOW: Final = 0x08000000
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,10 +65,9 @@ class HardwareInspection(BaseModel):
 def recommend_backend(profile: HardwareProfile) -> BackendRecommendation:
     """Recommend Granite only when its conservative startup policy is satisfied."""
     granite_safe = (
-        profile.platform in {"win32", "linux"}
-        and profile.machine.lower() in {"amd64", "x86_64"}
+        supports_granite(platform=profile.platform, machine=profile.machine)
         and profile.nvidia_gpu_count == 1
-        and profile.maximum_free_vram_bytes >= GRANITE_FREE_VRAM_FLOOR_BYTES
+        and profile.maximum_free_vram_bytes >= MINIMUM_FREE_VRAM_BYTES
     )
     if granite_safe:
         return BackendRecommendation(
@@ -78,10 +76,7 @@ def recommend_backend(profile: HardwareProfile) -> BackendRecommendation:
             reason=RecommendationReason.SAFE_SINGLE_NVIDIA_GPU,
         )
 
-    apple_silicon = (
-        profile.platform == "darwin"
-        and profile.machine.lower() in {"arm64", "aarch64"}
-    )
+    apple_silicon = profile.platform == "darwin" and profile.machine.lower() in {"arm64", "aarch64"}
     if apple_silicon:
         return BackendRecommendation(
             backend=Backend.PARAKEET,
@@ -128,7 +123,6 @@ def _nvidia_free_vram_bytes() -> tuple[int, ...]:
 
 
 def _query_nvidia_smi(executable: str) -> subprocess.CompletedProcess[str] | None:
-    creation_flags = WINDOWS_CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
         return subprocess.run(  # noqa: S603 - executable comes from shutil.which
             [
@@ -140,7 +134,7 @@ def _query_nvidia_smi(executable: str) -> subprocess.CompletedProcess[str] | Non
             capture_output=True,
             text=True,
             timeout=NVIDIA_SMI_TIMEOUT_SECONDS,
-            creationflags=creation_flags,
+            creationflags=HIDDEN_WINDOW_FLAGS,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

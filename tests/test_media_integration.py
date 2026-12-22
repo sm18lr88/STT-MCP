@@ -2,89 +2,115 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import wave
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
-import anyio
 import pytest
 
-from stt_mcp.media import MediaInfo, normalize_media, probe_media
+from stt_mcp.media import MediaToolError, normalize_media
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+requires_ffmpeg = pytest.mark.skipif(
+    shutil.which("ffmpeg") is None, reason="FFmpeg is not installed"
+)
 
+
+def _ffmpeg(*arguments: str) -> None:
+    _ = subprocess.run(("ffmpeg", "-v", "error", *arguments), check=True)  # noqa: S603, S607
+
+
+def _tone(seconds: int) -> tuple[str, ...]:
+    return ("-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}")
+
+
+@requires_ffmpeg
 @pytest.mark.anyio
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="FFmpeg is not installed")
-async def test_normalize_media_produces_16khz_mono_wav(tmp_path: Path) -> None:
-    # Given
+async def test_normalize_media_cuts_contiguous_16khz_mono_chunks(tmp_path: Path) -> None:
     source = tmp_path / "source tone.mp4"
-    generated = await anyio.run_process(
-        (
-            "ffmpeg",
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:duration=2",
-            "-c:a",
-            "aac",
-            str(source),
-        ),
-        check=False,
-    )
-    assert generated.returncode == 0
+    _ffmpeg(*_tone(65), "-ac", "2", "-ar", "44100", "-c:a", "aac", str(source))
 
-    # When
-    info = await probe_media(source)
-    chunks = await normalize_media(source_path=source, output_directory=tmp_path / "chunks")
-    chunk_info = await probe_media(chunks[0].path)
+    audio = await normalize_media(source_path=source, output_directory=tmp_path / "chunks")
 
-    # Then
-    assert 1.9 < info.duration_seconds < 2.1
-    assert len(chunks) == 1
-    assert chunk_info.sample_rate == 16_000
-    assert chunk_info.channels == 1
+    chunks = audio.chunks
+    assert [chunk.index for chunk in chunks] == list(range(len(chunks)))
     assert chunks[0].start_seconds == 0.0
-    assert 1.9 < chunks[0].end_seconds < 2.1
+    assert all(left.end_seconds == right.start_seconds for left, right in pairwise(chunks))
+    assert all(chunk.end_seconds - chunk.start_seconds <= 30.0 for chunk in chunks)
+    assert chunks[-1].end_seconds == pytest.approx(65.0, abs=0.1)
+    frames = b""
+    for item in chunks:
+        with wave.open(str(item.path), "rb") as chunk:
+            assert (chunk.getframerate(), chunk.getnchannels()) == (16_000, 1)
+            frames += chunk.readframes(chunk.getnframes())
+    with wave.open(str(audio.path), "rb") as whole:
+        assert frames == whole.readframes(whole.getnframes())
+
+
+@requires_ffmpeg
+@pytest.mark.anyio
+async def test_normalize_media_cuts_at_the_pause_before_the_limit(tmp_path: Path) -> None:
+    source = tmp_path / "paused.wav"
+    speech = "aevalsrc='if(between(t,28,28.5),0,0.3*sin(2764*t))':d=40"
+    _ffmpeg("-f", "lavfi", "-i", speech, str(source))
+
+    audio = await normalize_media(source_path=source, output_directory=tmp_path / "chunks")
+
+    assert len(audio.chunks) == 2
+    assert 28.0 < audio.chunks[0].end_seconds < 28.5
+
+
+@requires_ffmpeg
+@pytest.mark.anyio
+async def test_normalize_media_accepts_audio_shorter_than_video(tmp_path: Path) -> None:
+    source = tmp_path / "short-audio.mp4"
+    video = ("-f", "lavfi", "-i", "color=c=black:s=64x64:r=5:d=61")
+    _ffmpeg(*video, *_tone(55), "-c:v", "mpeg4", "-c:a", "aac", str(source))
+
+    audio = await normalize_media(source_path=source, output_directory=tmp_path / "chunks")
+
+    assert len(audio.chunks) == 2
+    assert audio.chunks[-1].end_seconds == pytest.approx(55.0, abs=0.1)
+
+
+@requires_ffmpeg
+@pytest.mark.anyio
+async def test_normalize_media_accepts_recordings_without_a_stored_duration(tmp_path: Path) -> None:
+    source = tmp_path / "live.webm"
+    _ffmpeg(*_tone(2), "-c:a", "libopus", "-f", "webm", "-live", "1", str(source))
+
+    audio = await normalize_media(source_path=source, output_directory=tmp_path / "chunks")
+
+    assert audio.chunks[0].end_seconds == pytest.approx(2.0, abs=0.1)
+
+
+@requires_ffmpeg
+@pytest.mark.anyio
+async def test_normalize_media_rejects_damaged_audio(tmp_path: Path) -> None:
+    source = tmp_path / "damaged.mp3"
+    _ffmpeg(*_tone(5), str(source))
+    content = bytearray(source.read_bytes())
+    middle = len(content) // 2
+    content[middle : middle + 2_000] = b"\xff" * 2_000
+    _ = source.write_bytes(content)
+
+    with pytest.raises(MediaToolError, match=r"damaged\.mp3"):
+        _ = await normalize_media(source_path=source, output_directory=tmp_path / "chunks")
 
 
 @pytest.mark.anyio
-async def test_normalize_media_exits_on_ffmpeg_decode_error(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+async def test_normalize_media_explains_missing_ffmpeg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def run_ffmpeg(
-        command: tuple[str, ...],
-        *,
-        stdout: int,
-        stderr: int,
-        check: bool,
-        creationflags: int,
-    ) -> subprocess.CompletedProcess[bytes]:
-        assert stdout == subprocess.PIPE
-        assert stderr == subprocess.PIPE
-        assert check is False
-        assert creationflags >= 0
-        assert "-xerror" in command
-        await anyio.Path(command[-1].replace("%06d", "000000")).touch()
-        return subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
+    source = tmp_path / "speech.wav"
+    source.touch()
 
-    async def probe_damaged_media(_: Path) -> MediaInfo:
-        return MediaInfo(duration_seconds=1.0, sample_rate=16_000, channels=1)
+    async def missing(*_arguments: object, **_options: object) -> None:
+        raise FileNotFoundError
 
-    # Given
-    monkeypatch.setattr("stt_mcp.media.anyio.run_process", run_ffmpeg)
-    monkeypatch.setattr(
-        "stt_mcp.media.probe_media",
-        probe_damaged_media,
-    )
+    monkeypatch.setattr("stt_mcp.media.anyio.run_process", missing)
 
-    # When
-    chunks = await normalize_media(
-        source_path=tmp_path / "damaged.mp4",
-        output_directory=tmp_path / "chunks",
-    )
-
-    # Then
-    assert len(chunks) == 1
+    with pytest.raises(MediaToolError, match="ffmpeg is not on PATH"):
+        _ = await normalize_media(source_path=source, output_directory=tmp_path / "chunks")

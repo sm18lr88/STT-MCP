@@ -18,12 +18,29 @@ from typing import TYPE_CHECKING, Final, override
 from filelock import FileLock, Timeout
 from pydantic import TypeAdapter, ValidationError
 
+from stt_mcp.aligner_assets import ALIGNER_DIRECTORY_ENVIRONMENT_VARIABLE
+from stt_mcp.configuration import CONFIG_PATH_ENVIRONMENT_VARIABLE
+from stt_mcp.errors import SttMcpError
+from stt_mcp.platform_support import absolute_environment_path
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
 
 SERVER_NAME: Final = "stt-mcp"
 LOCK_TIMEOUT_SECONDS: Final = 30.0
-type JsonValue = None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
+OMO_CONNECT_TIMEOUT_MS: Final = 60_000
+OMO_REQUEST_TIMEOUT_MS: Final = 3_600_000
+# OmO starts servers without the user's environment, so asset locations must travel in the entry.
+FORWARDED_ENVIRONMENT: Final = (
+    CONFIG_PATH_ENVIRONMENT_VARIABLE,
+    ALIGNER_DIRECTORY_ENVIRONMENT_VARIABLE,
+    "HF_HOME",
+    "HF_HUB_CACHE",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+)
+type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 type JsonObject = dict[str, JsonValue]
 JSON_OBJECT_ADAPTER: Final[TypeAdapter[JsonObject]] = TypeAdapter(JsonObject)
 
@@ -33,18 +50,20 @@ class RegistrationClient(StrEnum):
 
     OPENCODE = "opencode"
     CLAUDE_DESKTOP = "claude-desktop"
+    OMO = "omo"
 
 
 CLIENT_SECTION_NAMES: Final[Mapping[RegistrationClient, str]] = MappingProxyType(
     {
         RegistrationClient.OPENCODE: "mcp",
         RegistrationClient.CLAUDE_DESKTOP: "mcpServers",
+        RegistrationClient.OMO: "mcpServers",
     }
 )
 
 
-@dataclass(frozen=True, slots=True)
-class ClientConfigError(Exception):
+@dataclass(eq=False)
+class ClientConfigError(SttMcpError):
     """Raised when an MCP client configuration cannot be preserved safely."""
 
     path: Path
@@ -61,7 +80,7 @@ def default_config_path(client: RegistrationClient) -> Path:
 
 
 def _opencode_config_path() -> Path:
-    root = _absolute_environment_path("XDG_CONFIG_HOME") or Path.home() / ".config"
+    root = absolute_environment_path("XDG_CONFIG_HOME") or Path.home() / ".config"
     return root / "opencode" / "opencode.json"
 
 
@@ -80,7 +99,7 @@ def _claude_desktop_config_path() -> Path:
 
 
 def _windows_claude_desktop_config_path() -> Path:
-    appdata = _absolute_environment_path("APPDATA")
+    appdata = absolute_environment_path("APPDATA")
     if appdata is None:
         raise ClientConfigError(
             path=Path.home(),
@@ -89,18 +108,16 @@ def _windows_claude_desktop_config_path() -> Path:
     return appdata / "Claude" / "claude_desktop_config.json"
 
 
-def _absolute_environment_path(name: str) -> Path | None:
-    configured = os.environ.get(name)
-    if not configured:
-        return None
-    candidate = Path(configured)
-    return candidate if candidate.is_absolute() else None
+def _omo_config_path() -> Path:
+    root = absolute_environment_path("OMO_CODING_AGENT_DIR") or Path.home() / ".omo" / "agent"
+    return root / "mcp.json"
 
 
 CONFIG_PATH_RESOLVERS: Final[Mapping[RegistrationClient, Callable[[], Path]]] = MappingProxyType(
     {
         RegistrationClient.OPENCODE: _opencode_config_path,
         RegistrationClient.CLAUDE_DESKTOP: _claude_desktop_config_path,
+        RegistrationClient.OMO: _omo_config_path,
     }
 )
 
@@ -120,11 +137,26 @@ def _claude_desktop_server_entry(executable: Path) -> JsonObject:
     }
 
 
+def _omo_server_entry(executable: Path) -> JsonObject:
+    environment: JsonObject = {
+        name: os.environ[name] for name in FORWARDED_ENVIRONMENT if os.environ.get(name)
+    }
+    return {
+        "type": "stdio",
+        "command": str(executable),
+        "args": ["-m", "stt_mcp.server"],
+        "env": environment,
+        "connectTimeoutMs": OMO_CONNECT_TIMEOUT_MS,
+        "requestTimeoutMs": OMO_REQUEST_TIMEOUT_MS,
+    }
+
+
 SERVER_ENTRY_BUILDERS: Final[Mapping[RegistrationClient, Callable[[Path], JsonObject]]] = (
     MappingProxyType(
         {
             RegistrationClient.OPENCODE: _opencode_server_entry,
             RegistrationClient.CLAUDE_DESKTOP: _claude_desktop_server_entry,
+            RegistrationClient.OMO: _omo_server_entry,
         }
     )
 )

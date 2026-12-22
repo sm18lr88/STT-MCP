@@ -10,7 +10,7 @@ import pytest
 from stt_mcp.backend import Backend, ParakeetDevice
 from stt_mcp.configuration import ParakeetSettings
 from stt_mcp.media import NormalizedChunk
-from stt_mcp.parakeet import ParakeetEngine, ParakeetProcessError
+from stt_mcp.parakeet import ParakeetEngine, ParakeetLaunchError, ParakeetProcessError
 
 
 def _write_fake_cli(path: Path, source: str) -> None:
@@ -78,6 +78,15 @@ def test_parakeet_engine_reports_exit_code_and_stderr(tmp_path: Path) -> None:
         _ = anyio.run(engine.transcribe, _chunk(tmp_path))
     assert captured.value.returncode == 7
     assert captured.value.stderr == "model load failed"
+
+
+def test_parakeet_engine_names_an_executable_that_cannot_launch(tmp_path: Path) -> None:
+    executable = tmp_path / "parakeet-cli.exe"
+    _ = executable.write_text("not a program", encoding="utf-8")
+    settings = _settings(tmp_path).model_copy(update={"executable": executable})
+
+    with pytest.raises(ParakeetLaunchError, match="parakeet-cli"):
+        _ = anyio.run(ParakeetEngine(settings=settings).transcribe, _chunk(tmp_path))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process liveness probe")

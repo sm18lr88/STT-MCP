@@ -6,26 +6,21 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.13,<3.14"
 dependencies = [
-    "anyio==4.14.2",
-    "filelock==3.32.0",
-    "mcp[cli]==1.28.1",
-    "pydantic==2.13.4",
-    "rich==15.0.0",
-    "typer==0.27.0",
+    "anyio==4.16.0",
+    "filelock==4.7.0",
+    "mcp==2.4.0",
+    "pydantic==2.14.4",
+    "typer==0.29.5",
 ]
 
 [project.optional-dependencies]
 granite = [
-    "accelerate==1.14.0",
-    "flash-attn==2.8.3 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "huggingface-hub==1.24.0",
-    "ninja==1.13.0 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "nvidia-ml-py==13.610.43",
-    "safetensors==0.8.0",
-    "soundfile==0.14.0",
-    "torch==2.9.1 ; sys_platform == 'linux' or sys_platform == 'win32'",
-    "torchaudio==2.9.1 ; sys_platform == 'linux' or sys_platform == 'win32'",
-    "transformers==5.14.1",
+    "accelerate==1.16.0",
+    "huggingface-hub==2.8.0",
+    "nvidia-ml-py==13.620.70",
+    "torch==2.16.0 ; sys_platform == 'linux' or sys_platform == 'win32'",
+    "torchaudio==2.11.1 ; sys_platform == 'linux' or sys_platform == 'win32'",
+    "transformers==5.27.1",
 ]
 
 [project.scripts]
@@ -37,40 +32,29 @@ build-backend = "hatchling.build"
 
 [dependency-groups]
 dev = [
-    "basedpyright==1.39.9",
-    "coverage==7.15.2",
-    "mypy==2.3.0",
-    "pre-commit==4.6.1",
-    "pytest==9.1.1",
-    "ruff==0.15.22",
-    "ty==0.0.62",
+    "basedpyright==1.40.2",
+    "coverage==7.18.0",
+    "mypy==2.5.0",
+    "pre-commit==4.7.0",
+    "pytest==9.2.0",
+    "ruff==0.17.8",
+    "ty==1.5.0",
 ]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/stt_mcp"]
 
-[tool.uv]
-no-build-isolation-package = ["flash-attn"]
-
 [tool.uv.sources]
 torch = [
-    { index = "pytorch-cu128", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+    { index = "pytorch-cu132", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
 torchaudio = [
-    { index = "pytorch-cu128", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+    { index = "pytorch-cu132", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
 
-[tool.uv.extra-build-dependencies]
-flash-attn = [{ requirement = "torch", match-runtime = true }]
-
-[[tool.uv.dependency-metadata]]
-name = "flash-attn"
-version = "2.8.3"
-requires-dist = ["einops", "torch"]
-
 [[tool.uv.index]]
-name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
 explicit = true
 
 [tool.basedpyright]
@@ -128,6 +112,9 @@ unfixable = []
 "tests/test_setup_cli.py" = ["S603"]
 "src/stt_mcp/engine_factory.py" = ["PLC0415"]
 "typings/**/*.pyi" = ["N802"]
+
+[tool.ruff.lint.flake8-type-checking]
+runtime-evaluated-base-classes = ["pydantic.BaseModel"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"

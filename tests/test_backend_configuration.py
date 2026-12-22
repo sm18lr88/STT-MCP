@@ -98,7 +98,7 @@ def test_runtime_config_ignores_invalid_xdg_base(
     configured: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("stt_mcp.configuration.sys.platform", "linux")
+    monkeypatch.setattr("stt_mcp.platform_support.sys.platform", "linux")
     monkeypatch.setenv("XDG_CONFIG_HOME", configured)
 
     path = default_config_path()
@@ -107,7 +107,7 @@ def test_runtime_config_ignores_invalid_xdg_base(
 
 
 def test_runtime_config_ignores_empty_windows_base(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("stt_mcp.configuration.sys.platform", "win32")
+    monkeypatch.setattr("stt_mcp.platform_support.sys.platform", "win32")
     monkeypatch.setenv("LOCALAPPDATA", "")
 
     path = default_config_path()

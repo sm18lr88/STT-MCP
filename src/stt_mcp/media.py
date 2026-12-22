@@ -1,53 +1,35 @@
-"""Cancellable FFmpeg media probing and audio normalization."""
+"""Cancellable FFmpeg decoding into normalized WAV audio and chunks cut at pauses."""
 
 from __future__ import annotations
 
 import subprocess
-import sys
+import wave
+from array import array
 from dataclasses import dataclass
-from pathlib import Path
-from typing import ClassVar, Final, override
+from typing import TYPE_CHECKING, Final, override
 
 import anyio
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+import anyio.to_thread
 
-from stt_mcp.transcript import plan_source_windows
+from stt_mcp.errors import SttMcpError
+from stt_mcp.platform_support import HIDDEN_WINDOW_FLAGS
 
-CREATE_NO_WINDOW: Final = 0x08000000
+if TYPE_CHECKING:
+    from pathlib import Path
 
-
-class _ProbeStream(BaseModel):
-    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="ignore")
-
-    sample_rate: int = Field(gt=0)
-    channels: int = Field(gt=0)
-
-
-class _ProbeFormat(BaseModel):
-    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="ignore")
-
-    duration: float = Field(gt=0.0)
-
-
-class _ProbePayload(BaseModel):
-    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="ignore")
-
-    streams: tuple[_ProbeStream, ...]
-    format: _ProbeFormat
-
-
-@dataclass(frozen=True, slots=True)
-class MediaInfo:
-    """Validated properties of the first audio stream."""
-
-    duration_seconds: float
-    sample_rate: int
-    channels: int
+SAMPLE_RATE: Final = 16_000
+SAMPLE_WIDTH: Final = 2
+MAXIMUM_CHUNK_FRAMES: Final = 30 * SAMPLE_RATE
+CUT_SEARCH_FRAMES: Final = 3 * SAMPLE_RATE
+LOUDNESS_FRAMES: Final = SAMPLE_RATE // 100
+PAUSE_BLOCKS: Final = 10
+# FFmpeg 6.1 stops at damaged audio under -xerror but still exits 0, leaving a truncated file.
+DECODE_FAILURE: Final = b"Error processing packet in decoder"
 
 
 @dataclass(frozen=True, slots=True)
 class NormalizedChunk:
-    """One normalized WAV chunk and its coarse source timing."""
+    """One normalized WAV chunk and its position on the source clock."""
 
     index: int
     path: Path
@@ -56,147 +38,114 @@ class NormalizedChunk:
 
 
 @dataclass(frozen=True, slots=True)
-class MediaToolError(Exception):
-    """Raised when FFmpeg or FFprobe cannot process source media."""
+class NormalizedAudio:
+    """The whole source as one WAV plus the consecutive chunks cut from it."""
 
-    executable: str
+    path: Path
+    chunks: tuple[NormalizedChunk, ...]
+
+
+@dataclass(eq=False)
+class MediaToolError(SttMcpError):
+    """Raised when FFmpeg cannot turn the source into speech audio."""
+
     source_path: Path
     detail: str
 
     @override
     def __str__(self) -> str:
-        return f"{self.executable} could not process {self.source_path}: {self.detail}"
+        return f"could not read audio from {self.source_path}: {self.detail}"
 
 
-async def probe_media(source_path: Path) -> MediaInfo:
-    """Probe the first audio stream and parse its media properties."""
+async def normalize_media(*, source_path: Path, output_directory: Path) -> NormalizedAudio:
+    """Decode the first audio stream to 16 kHz mono PCM and cut it into chunks of at most 30 s."""
     if not await anyio.Path(source_path).is_file():
-        raise MediaToolError(
-            executable="ffprobe",
-            source_path=source_path,
-            detail="source file does not exist",
-        )
+        raise MediaToolError(source_path=source_path, detail="source file does not exist")
+    await anyio.Path(output_directory).mkdir(parents=True, exist_ok=True)
+    audio_path = output_directory / "source.wav"
+    await _decode_pcm16_mono(source_path, audio_path)
+    chunks = await anyio.to_thread.run_sync(_split_chunks, audio_path)
+    if not chunks:
+        raise MediaToolError(source_path=source_path, detail="the audio stream is empty")
+    return NormalizedAudio(path=audio_path, chunks=chunks)
 
-    completed = await anyio.run_process(
-        (
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "format=duration:stream=sample_rate,channels",
-            "-of",
-            "json",
-            str(source_path),
-        ),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        creationflags=_creation_flags(),
-    )
-    if completed.returncode != 0:
-        raise MediaToolError(
-            executable="ffprobe",
-            source_path=source_path,
-            detail=completed.stderr.decode("utf-8", errors="replace").strip(),
-        )
 
+async def _decode_pcm16_mono(source_path: Path, audio_path: Path) -> None:
     try:
-        payload = _ProbePayload.model_validate_json(completed.stdout)
-    except ValidationError as error:
-        raise MediaToolError(
-            executable="ffprobe",
-            source_path=source_path,
-            detail="media has no readable audio stream or duration",
-        ) from error
-    if not payload.streams:
-        raise MediaToolError(
-            executable="ffprobe",
-            source_path=source_path,
-            detail="media has no readable audio stream",
+        completed = await anyio.run_process(
+            (
+                "ffmpeg",
+                "-xerror",
+                "-v",
+                "error",
+                "-nostdin",
+                "-i",
+                str(source_path),
+                "-map",
+                "0:a:0",
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                str(SAMPLE_RATE),
+                "-c:a",
+                "pcm_s16le",
+                str(audio_path),
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            creationflags=HIDDEN_WINDOW_FLAGS,
         )
-    stream = payload.streams[0]
-    return MediaInfo(
-        duration_seconds=payload.format.duration,
-        sample_rate=stream.sample_rate,
-        channels=stream.channels,
-    )
-
-
-async def normalize_media(
-    *, source_path: Path, output_directory: Path
-) -> tuple[NormalizedChunk, ...]:
-    """Decode source media into 30-second 16 kHz mono PCM WAV chunks."""
-    info = await probe_media(source_path)
-    async_output_directory = anyio.Path(output_directory)
-    await async_output_directory.mkdir(parents=True, exist_ok=True)
-    output_pattern = output_directory / "chunk-%06d.wav"
-    await _decode_pcm16_mono(
-        source_path,
-        ("-f", "segment", "-segment_time", "30", "-reset_timestamps", "1", str(output_pattern)),
-    )
-
-    chunk_paths = tuple(
-        sorted([Path(path) async for path in async_output_directory.glob("chunk-*.wav")])
-    )
-    windows = plan_source_windows(duration_seconds=info.duration_seconds)
-    if len(chunk_paths) != len(windows):
+    except FileNotFoundError as error:
+        raise MediaToolError(source_path=source_path, detail="ffmpeg is not on PATH") from error
+    if completed.returncode != 0 or DECODE_FAILURE in completed.stderr:
         raise MediaToolError(
-            executable="ffmpeg",
-            source_path=source_path,
-            detail=f"expected {len(windows)} chunks but decoded {len(chunk_paths)}",
-        )
-    return tuple(
-        NormalizedChunk(
-            index=window.index,
-            path=chunk_path,
-            start_seconds=window.start_seconds,
-            end_seconds=window.end_seconds,
-        )
-        for chunk_path, window in zip(chunk_paths, windows, strict=True)
-    )
-
-
-async def normalize_full_audio(*, source_path: Path, output_path: Path) -> Path:
-    """Decode the whole source into one 16 kHz mono PCM WAV for forced word alignment."""
-    await _decode_pcm16_mono(source_path, (str(output_path),))
-    return output_path
-
-
-async def _decode_pcm16_mono(source_path: Path, output_arguments: tuple[str, ...]) -> None:
-    completed = await anyio.run_process(
-        (
-            "ffmpeg",
-            "-xerror",
-            "-v",
-            "error",
-            "-nostdin",
-            "-i",
-            str(source_path),
-            "-map",
-            "0:a:0",
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-c:a",
-            "pcm_s16le",
-            *output_arguments,
-        ),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        creationflags=_creation_flags(),
-    )
-    if completed.returncode != 0:
-        raise MediaToolError(
-            executable="ffmpeg",
             source_path=source_path,
             detail=completed.stderr.decode("utf-8", errors="replace").strip(),
         )
 
 
-def _creation_flags() -> int:
-    return CREATE_NO_WINDOW if sys.platform == "win32" else 0
+def _split_chunks(audio_path: Path) -> tuple[NormalizedChunk, ...]:
+    chunks: list[NormalizedChunk] = []
+    with wave.open(str(audio_path), "rb") as source:
+        total_frames = source.getnframes()
+        first_frame = 0
+        while first_frame < total_frames:
+            source.setpos(first_frame)
+            audio = source.readframes(MAXIMUM_CHUNK_FRAMES)
+            if first_frame + MAXIMUM_CHUNK_FRAMES < total_frames:
+                audio = audio[: _quietest_cut(audio) * SAMPLE_WIDTH]
+            end_frame = first_frame + len(audio) // SAMPLE_WIDTH
+            path = audio_path.with_name(f"chunk-{len(chunks):06d}.wav")
+            with wave.open(str(path), "wb") as chunk:
+                chunk.setparams(source.getparams())
+                chunk.writeframes(audio)
+            chunks.append(
+                NormalizedChunk(
+                    index=len(chunks),
+                    path=path,
+                    start_seconds=first_frame / SAMPLE_RATE,
+                    end_seconds=end_frame / SAMPLE_RATE,
+                )
+            )
+            first_frame = end_frame
+    return tuple(chunks)
+
+
+def _quietest_cut(audio: bytes) -> int:
+    """Return the frame at the middle of the quietest 100 ms near the end of a full window.
+
+    Granite can drop the last several words of a chunk that ends in the middle of a word.
+    """
+    samples = array("h", audio[-CUT_SEARCH_FRAMES * SAMPLE_WIDTH :])
+    loudness = [
+        sum(map(abs, samples[start : start + LOUDNESS_FRAMES]))
+        for start in range(0, CUT_SEARCH_FRAMES, LOUDNESS_FRAMES)
+    ]
+    pause = min(
+        range(len(loudness) - PAUSE_BLOCKS + 1),
+        key=lambda block: sum(loudness[block : block + PAUSE_BLOCKS]),
+    )
+    search_start = MAXIMUM_CHUNK_FRAMES - CUT_SEARCH_FRAMES
+    return search_start + (pause + PAUSE_BLOCKS // 2) * LOUDNESS_FRAMES

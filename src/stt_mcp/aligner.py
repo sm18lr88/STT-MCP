@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import sys
-import wave
-from array import array
 from typing import TYPE_CHECKING, ClassVar, Final, Protocol, final
 
 import torch
@@ -13,7 +10,7 @@ from torchaudio import functional as audio_functional
 from torchaudio import pipelines
 
 from stt_mcp.aligner_assets import verify_aligner_asset
-from stt_mcp.model import EXPECTED_SAMPLE_RATE, PCM16_SAMPLE_WIDTH, ModelContractError
+from stt_mcp.model import EXPECTED_SAMPLE_RATE, ModelContractError, load_pcm16_mono
 from stt_mcp.word_timing import ALIGNMENT_PAD_SECONDS, build_targets, words_from_frames
 
 if TYPE_CHECKING:
@@ -75,10 +72,10 @@ class WordAligner:
         tokens = text.split()
         if not tokens:
             return ()
-        waveform, window_start = _read_window(
+        waveform, window_start = load_pcm16_mono(
             audio_path,
-            max(0.0, start_seconds - ALIGNMENT_PAD_SECONDS),
-            end_seconds + ALIGNMENT_PAD_SECONDS,
+            start_seconds=max(0.0, start_seconds - ALIGNMENT_PAD_SECONDS),
+            end_seconds=end_seconds + ALIGNMENT_PAD_SECONDS,
         )
         window_seconds = waveform.shape[0] / EXPECTED_SAMPLE_RATE
         ids, owners = build_targets(tokens, self._dictionary)
@@ -111,28 +108,3 @@ class WordAligner:
         aligned, scores = audio_functional.forced_align(emission, targets, blank=CTC_BLANK)
         spans = audio_functional.merge_tokens(aligned[0], scores[0].exp())
         return tuple((span.start, span.end) for span in spans), window_seconds / frame_count
-
-
-def _read_window(audio_path: Path, start: float, end: float) -> tuple[torch.Tensor, float]:
-    try:
-        with wave.open(str(audio_path), "rb") as audio_file:
-            if (
-                audio_file.getframerate() != EXPECTED_SAMPLE_RATE
-                or audio_file.getnchannels() != 1
-                or audio_file.getsampwidth() != PCM16_SAMPLE_WIDTH
-            ):
-                raise ModelContractError(
-                    detail=f"expected 16 kHz mono PCM16 WAV input: {audio_path}"
-                )
-            total = audio_file.getnframes()
-            first = min(int(start * EXPECTED_SAMPLE_RATE), max(total - 1, 0))
-            count = max(1, min(total, int(end * EXPECTED_SAMPLE_RATE)) - first)
-            audio_file.setpos(first)
-            frames = audio_file.readframes(count)
-    except (OSError, EOFError, wave.Error) as error:
-        raise ModelContractError(detail=f"could not read alignment WAV: {audio_path}") from error
-    samples = array("h")
-    samples.frombytes(frames)
-    if sys.byteorder == "big":
-        samples.byteswap()
-    return torch.tensor(samples, dtype=torch.float32) / 32_768.0, first / EXPECTED_SAMPLE_RATE

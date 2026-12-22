@@ -9,18 +9,19 @@ checks and real MCP acceptance test pass on that machine.
 | Environment | Backend | Status | Execution |
 | --- | --- | --- | --- |
 | Windows 10/11 x86-64, bare metal | Parakeet | Supported and locally verified | CPU |
-| Windows 10/11 x86-64, bare metal | Granite | Supported and locally verified | CUDA 12.8 with SDPA |
+| Windows 10/11 x86-64, bare metal | Granite | Supported and locally verified | CUDA 13.2 with SDPA |
 | Linux x86-64, bare metal | Parakeet | Implemented, not locally verified | CPU |
-| Linux x86-64, bare metal | Granite | Implemented, not locally verified | CUDA 12.8 with FlashAttention 2 |
+| Linux x86-64, bare metal | Granite | Implemented, not locally verified | CUDA 13.2 with SDPA |
 | Linux arm64, bare metal | Parakeet | Implemented, not locally verified | CPU |
 | WSL2 x86-64 | Parakeet or Granite | Implemented, not locally verified | CPU or CUDA |
 | macOS arm64 | Parakeet | Implemented, not locally verified | Metal |
 | macOS x86-64 | Parakeet | Implemented, not locally verified | CPU |
-| Containers | Any | Unsupported and unverified | Undefined |
+| Ubuntu 24.04 x86-64 container, Docker Desktop on WSL2, `--gpus all` | Granite | Locally verified | CUDA 13.2 with SDPA |
+| Other containers | Any | Unverified | Undefined |
 
 Granite remains fail-closed: exactly one NVIDIA GPU must be visible and NVML must report at least
 8 GiB globally free before startup. Do not set or remap `CUDA_VISIBLE_DEVICES`. The 8 GiB floor is
-conservative startup headroom over a measured 4.607 GiB peak, not intrinsic model consumption.
+conservative startup headroom over a measured 4.45 GiB peak, not intrinsic model consumption.
 
 Parakeet does not use CUDA in STT-MCP. The selected release executable and GGUF must already exist
 locally; runtime code never downloads either asset.
@@ -30,7 +31,7 @@ locally; runtime code never downloads either asset.
 Every path requires:
 
 - [uv](https://docs.astral.sh/uv/) with managed CPython 3.13;
-- `ffmpeg` and `ffprobe` on `PATH`;
+- `ffmpeg` on `PATH`;
 - enough storage for the selected runtime and model;
 - network access while installing dependencies, runtimes, and models.
 
@@ -38,7 +39,6 @@ Every path requires:
 uv --version
 uv python install 3.13
 ffmpeg -version
-ffprobe -version
 uv sync --python 3.13 --locked
 uv run stt-mcp setup inspect
 ```
@@ -230,9 +230,8 @@ uv run stt-mcp setup configure --backend granite
 
 ### Validate CUDA
 
-Install a current NVIDIA driver compatible with CUDA 12.8. Linux and WSL2 also require the CUDA
-Toolkit, a C/C++ toolchain, and `nvcc` because the locked environment builds FlashAttention 2.
-WSL2 must use the Windows host's WSL-capable NVIDIA driver, not a Linux display driver inside WSL.
+Install a current NVIDIA driver compatible with CUDA 13.2. No platform needs the CUDA Toolkit or a
+compiler: the locked PyTorch wheels carry the CUDA runtime. WSL2 must use the Windows host's WSL-capable NVIDIA driver, not a Linux display driver inside WSL.
 
 Verify exactly one GPU and the global free-memory floor:
 
@@ -247,28 +246,25 @@ Verify PyTorch:
 uv run python -c "import torch; print(torch.__version__); print(torch.version.cuda); print(torch.cuda.is_available()); print(torch.cuda.device_count())"
 ```
 
-Linux and WSL2 must also run:
-
-```console
-nvcc --version
-uv run python -c "import flash_attn; print(flash_attn.__version__)"
-```
-
 ### Download and verify the model
 
 The reviewed Granite model boundary is:
 
 ```text
 MODEL_ID=ibm-granite/granite-speech-4.1-2b-nar
-MODEL_REVISION=99a4df9007ac5682f9daa093fb7008ff606e9a5d
+MODEL_REVISION=2a43cb08122f9ec35ecfa12f67dc7d8a242dae6d
 ```
 
 Download and verify the exact snapshot:
 
 ```console
-uv run hf download ibm-granite/granite-speech-4.1-2b-nar --revision 99a4df9007ac5682f9daa093fb7008ff606e9a5d --quiet
-uv run hf cache verify ibm-granite/granite-speech-4.1-2b-nar --revision 99a4df9007ac5682f9daa093fb7008ff606e9a5d --fail-on-missing-files
+uv run hf download ibm-granite/granite-speech-4.1-2b-nar --revision 2a43cb08122f9ec35ecfa12f67dc7d8a242dae6d --quiet
+uv run hf cache verify ibm-granite/granite-speech-4.1-2b-nar --revision 2a43cb08122f9ec35ecfa12f67dc7d8a242dae6d --fail-on-missing-files
 ```
+
+This step is required: the worker runs with the Hugging Face Hub offline, so a missing snapshot fails
+the request with an error that names the download command. If `HF_HOME` or `HF_HUB_CACHE` moves the
+cache, the MCP client must pass the same variable to the server (`register omo` does this).
 
 `GraniteTranscriber.load()` uses `trust_remote_code=True`. Review Python files and upstream diffs
 before changing the revision. Never replace the commit with `main`, a branch, or an unreviewed tag.
@@ -306,6 +302,7 @@ Contributors should install the Granite extra because the complete test suite co
 ```console
 uv sync --python 3.13 --locked --extra granite
 uv run ruff check .
+uv run ruff format --check .
 uv run basedpyright
 uv run ty check src tests
 uv run mypy
@@ -351,12 +348,12 @@ uv run stt-mcp transcribe $Media --output ".artifacts\cli-smoke" --format json -
 ```
 
 Inspect the JSON for the confirmed backend and useful recognition. Verify that the CLI published
-JSON, SRT, and VTT. Timing remains coarse 30-second source-window timing.
+JSON, SRT, and VTT. Timing remains coarse source-window timing, with windows of at most 30 seconds.
 
 With Granite and the aligner weights installed, repeat the smoke test with `--word-timestamps` and
 confirm that `timing_quality` is `word` and every segment lists monotonic `words`.
 
-### FastMCP acceptance
+### MCP acceptance
 
 ```powershell
 $env:STT_MCP_TEST_MEDIA = $Media
@@ -390,6 +387,7 @@ pgrep -af 'parakeet-cli|stt_mcp\.worker' || true
 After acceptance passes:
 
 ```console
+uv run stt-mcp register omo
 uv run stt-mcp register opencode
 uv run stt-mcp register claude-desktop
 ```
@@ -397,6 +395,11 @@ uv run stt-mcp register claude-desktop
 Register only installed clients. Restart the client, confirm the `transcribe` tool is listed, and
 call it with the same absolute speech path. Registration launches `-m stt_mcp.server`; backend
 selection remains in the persisted STT-MCP configuration, not in each client configuration.
+
+OmO starts MCP servers without the user's environment, so `register omo` copies the current
+`STT_MCP_CONFIG`, `STT_MCP_ALIGNER_DIR`, `HF_HOME`, `HF_HUB_CACHE`, `XDG_CONFIG_HOME`,
+`XDG_DATA_HOME`, and `XDG_CACHE_HOME` values into the entry. Run it
+again after changing any of them.
 
 ### Codex
 
@@ -416,6 +419,7 @@ run `codex mcp remove stt-mcp`.
 ## 9. Cleanup
 
 ```console
+uv run stt-mcp unregister omo
 uv run stt-mcp unregister opencode
 uv run stt-mcp unregister claude-desktop
 ```
@@ -432,7 +436,7 @@ An agent declaring setup complete must report:
 - OS, architecture, and bare-metal or WSL2 status;
 - inspection JSON, recommended backend, user-confirmed backend, and persisted config path;
 - exact runtime/model revisions and successful SHA-256 or Hugging Face cache verification;
-- FFmpeg/FFprobe versions and Granite CUDA details when applicable;
+- FFmpeg version and Granite CUDA details when applicable;
 - static gates, default pytest, build, CLI smoke, and MCP acceptance outcomes;
 - transcript sanity observations and recognition errors;
 - zero surviving backend processes;

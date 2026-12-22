@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import sys
 import wave
-from array import array
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -21,13 +19,15 @@ import torch
 from torch.nn import functional
 from transformers import AutoModel, AutoProcessor
 
+from stt_mcp.errors import SttMcpError
+from stt_mcp.runtime_policy import MODEL_ID, MODEL_REVISION
+
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from stt_mcp.runtime_policy import AttentionImplementation
+    from transformers import PreTrainedModel
 
-MODEL_ID: Final = "ibm-granite/granite-speech-4.1-2b-nar"
-MODEL_REVISION: Final = "99a4df9007ac5682f9daa093fb7008ff606e9a5d"
+
 EXPECTED_SAMPLE_RATE: Final = 16_000
 PCM16_SAMPLE_WIDTH: Final = 2
 MINIMUM_WAVEFORM_SAMPLES: Final = 320
@@ -72,8 +72,8 @@ class GraniteProcessor(Protocol):
         ...
 
 
-@dataclass(frozen=True, slots=True)
-class ModelContractError(Exception):
+@dataclass(eq=False)
+class ModelContractError(SttMcpError):
     """Raised when the pinned model or audio violates its expected contract."""
 
     detail: str
@@ -105,28 +105,39 @@ class GraniteTranscriber:
         self._device = device
 
     @classmethod
-    def load(cls, *, device: str, attention: AttentionImplementation) -> GraniteTranscriber:
+    def load(cls, *, device: str) -> GraniteTranscriber:
         """Load the exact reviewed model revision on the selected CUDA backend."""
-        loaded_model = AutoModel.from_pretrained(
-            MODEL_ID,
-            revision=MODEL_REVISION,
-            trust_remote_code=True,
-            attn_implementation=attention.value,
-            device_map=device,
-            dtype=torch.bfloat16,
-        ).eval()
-        loaded_processor = AutoProcessor.from_pretrained(
-            MODEL_ID,
-            revision=MODEL_REVISION,
-            trust_remote_code=True,
-        )
+        try:
+            loaded_model = AutoModel.from_pretrained(
+                MODEL_ID,
+                revision=MODEL_REVISION,
+                trust_remote_code=True,
+                attn_implementation="sdpa",
+                device_map=device,
+                dtype=torch.bfloat16,
+                # Transformers otherwise downloads and runs unpinned kernels from the Hub.
+                use_kernels=False,
+            ).eval()
+            loaded_processor = AutoProcessor.from_pretrained(
+                MODEL_ID,
+                revision=MODEL_REVISION,
+                trust_remote_code=True,
+            )
+        except OSError as error:
+            raise ModelContractError(
+                detail=(
+                    "could not load the pinned Granite model from the Hugging Face cache; run "
+                    f"`uv run hf download {MODEL_ID} --revision {MODEL_REVISION}` ({error})"
+                )
+            ) from error
+        _require_cuda_weights(loaded_model)
         if not isinstance(loaded_model, GraniteModel):
             raise ModelContractError(detail="pinned Granite model has no transcribe capability")
         return cls(model=loaded_model, processor=loaded_processor, device=device)
 
     def transcribe(self, audio_path: Path) -> str:
         """Transcribe one normalized 16 kHz mono WAV file."""
-        waveform = _load_pcm16_mono(audio_path)
+        waveform, _ = load_pcm16_mono(audio_path)
         if waveform.shape[0] < MINIMUM_WAVEFORM_SAMPLES:
             waveform = functional.pad(
                 waveform,
@@ -148,7 +159,19 @@ class GraniteTranscriber:
         return decoded[0].strip()
 
 
-def _load_pcm16_mono(audio_path: Path) -> torch.Tensor:
+def _require_cuda_weights(model: PreTrainedModel) -> None:
+    """Refuse a model that was offloaded or silently placed on the CPU."""
+    devices = {parameter.device.type for parameter in model.parameters()}
+    if devices != {"cuda"}:
+        raise ModelContractError(
+            detail=f"Granite must run entirely on CUDA; its weights are on {sorted(devices)}"
+        )
+
+
+def load_pcm16_mono(
+    audio_path: Path, *, start_seconds: float = 0.0, end_seconds: float | None = None
+) -> tuple[torch.Tensor, float]:
+    """Read a window of a 16 kHz mono WAV and return it with its actual start time."""
     try:
         with wave.open(str(audio_path), "rb") as audio_file:
             if (
@@ -159,12 +182,14 @@ def _load_pcm16_mono(audio_path: Path) -> torch.Tensor:
                 raise ModelContractError(
                     detail=f"expected 16 kHz mono PCM16 WAV input: {audio_path}"
                 )
-            frames = audio_file.readframes(audio_file.getnframes())
+            total = audio_file.getnframes()
+            if total == 0:
+                raise ModelContractError(detail=f"normalized WAV has no audio: {audio_path}")
+            first = min(int(start_seconds * EXPECTED_SAMPLE_RATE), total - 1)
+            last = total if end_seconds is None else int(end_seconds * EXPECTED_SAMPLE_RATE)
+            audio_file.setpos(first)
+            frames = audio_file.readframes(max(1, min(total, last) - first))
     except (OSError, EOFError, wave.Error) as error:
         raise ModelContractError(detail=f"could not read normalized WAV: {audio_path}") from error
-
-    samples = array("h")
-    samples.frombytes(frames)
-    if sys.byteorder == "big":
-        samples.byteswap()
-    return torch.tensor(samples, dtype=torch.float32) / 32_768.0
+    samples = torch.frombuffer(bytearray(frames), dtype=torch.int16)
+    return samples.to(torch.float32) / 32_768.0, first / EXPECTED_SAMPLE_RATE

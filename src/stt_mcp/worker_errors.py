@@ -1,9 +1,11 @@
 """Failures raised while owning the persistent Granite worker."""
 
+from dataclasses import dataclass
 from typing import Final, override
 
 import anyio
 
+from stt_mcp.errors import SttMcpError
 from stt_mcp.worker_protocol import WorkerProtocolError
 
 WORKER_COMMUNICATION_EXCEPTIONS: Final[tuple[type[Exception], ...]] = (
@@ -14,22 +16,11 @@ WORKER_COMMUNICATION_EXCEPTIONS: Final[tuple[type[Exception], ...]] = (
 )
 
 
-class WorkerBusyError(Exception):
-    """Raised when another transcription owns the worker."""
-
-    @override
-    def __str__(self) -> str:
-        return "STT-MCP is busy with another transcription"
-
-
-class WorkerFailureError(Exception):
+@dataclass(eq=False)
+class WorkerFailureError(SttMcpError):
     """Raised when the worker cannot satisfy a request."""
 
     detail: str
-
-    def __init__(self, detail: str) -> None:
-        super().__init__(detail)
-        self.detail = detail
 
     @override
     def __str__(self) -> str:

@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import TYPE_CHECKING, final
 from uuid import uuid4
 
 import pytest
 from anyio.lowlevel import checkpoint
-from mcp.shared.memory import create_connected_server_and_client_session
+from mcp.client import Client
+from pydantic import BaseModel
 from typer.testing import CliRunner
 
 import stt_mcp.cli as cli_module
@@ -20,10 +20,9 @@ from stt_mcp.contracts import (
     TranscriptJsonPayload,
     TranscriptWord,
 )
-from stt_mcp.job_contracts import CompletedJob
+from stt_mcp.job_contracts import CompletedJob, TranscriptionJobStatus
 from stt_mcp.media import NormalizedChunk
 from stt_mcp.parakeet import ParakeetEngine
-from stt_mcp.runtime_policy import select_runtime
 from stt_mcp.server import mcp
 from stt_mcp.service import TranscriptionRequest, TranscriptionService
 from stt_mcp.supervisor import WorkerSupervisor
@@ -46,6 +45,14 @@ if TYPE_CHECKING:
     from stt_mcp.worker_protocol import WorkerCommand
 
 REFERENCE_MEDIA_PATH = Path(__file__).parent.parent / "assets" / "test-audio.mp3"
+
+
+class JobEnvelope(BaseModel):
+    result: TranscriptionJobStatus
+
+
+class JobResponse(BaseModel):
+    structured_content: JobEnvelope
 
 
 @final
@@ -101,7 +108,7 @@ class PlainEngine:
 
 
 def test_only_granite_supervisor_exposes_word_capability(tmp_path: Path) -> None:
-    supervisor = WorkerSupervisor(select_runtime(platform="win32", machine="AMD64"))
+    supervisor = WorkerSupervisor()
     parakeet = ParakeetEngine(
         ParakeetSettings(
             executable=tmp_path / "p.exe", model=tmp_path / "m", device=ParakeetDevice.CPU
@@ -146,12 +153,12 @@ async def test_service_aligns_every_chunk_against_full_source_audio(tmp_path: Pa
     document = result.document
     assert document.timing_quality is TimingQuality.WORD
     assert engine.plain_calls == 0
-    assert [(w.start_seconds, w.end_seconds) for w in engine.windows][:2] == [
-        (0.0, 30.0),
-        (30.0, 60.0),
+    assert [(w.start_seconds, w.end_seconds) for w in engine.windows] == [
+        (segment.start_seconds, segment.end_seconds) for segment in document.segments
     ]
     assert len({window.audio_path for window in engine.windows}) == 1
-    assert document.segments[1].words[0].start_seconds == 31.0
+    second = document.segments[1]
+    assert second.words[0].start_seconds == pytest.approx(second.start_seconds + 1.0, abs=0.001)
     srt = (tmp_path / "test-audio.srt").read_text(encoding="utf-8")
     assert "00:00:01,000 --> 00:00:01,400" in srt
 
@@ -205,19 +212,20 @@ async def test_mcp_start_transcription_forwards_word_timestamps(
         "word_timestamps": True,
     }
 
-    async with create_connected_server_and_client_session(mcp, raise_exceptions=True) as session:
+    async with Client(mcp, raise_exceptions=True) as session:
         accepted = await session.call_tool("start_transcription", arguments)
         while True:
             response = await session.call_tool("get_transcription_status", {"job_id": job_id})
-            assert response.structuredContent is not None
-            raw_status = json.dumps(response.structuredContent["result"])
-            if '"status": "running"' not in raw_status and '"status": "queued"' not in raw_status:
+            status = JobResponse.model_validate_json(
+                response.model_dump_json()
+            ).structured_content.result
+            if status.status not in {"queued", "running"}:
                 break
             await checkpoint()
 
-    assert accepted.isError is False
-    completed = CompletedJob.model_validate_json(raw_status)
-    assert completed.result.document.timing_quality is TimingQuality.WORD
+    assert accepted.is_error is False
+    assert isinstance(status, CompletedJob)
+    assert status.result.document.timing_quality is TimingQuality.WORD
     assert engine.windows
 
 
@@ -225,7 +233,7 @@ async def test_mcp_start_transcription_forwards_word_timestamps(
 async def test_supervisor_sends_alignment_window_and_returns_words(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    supervisor = WorkerSupervisor(select_runtime(platform="win32", machine="AMD64"))
+    supervisor = WorkerSupervisor()
     commands: list[WorkerCommand] = []
     word = TranscriptWord(text="hello", start_seconds=181.0, end_seconds=181.4)
 

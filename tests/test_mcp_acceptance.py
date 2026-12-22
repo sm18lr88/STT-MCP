@@ -4,40 +4,36 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, final, override
+from typing import final, override
 from uuid import uuid4
 
 import anyio
 import pytest
 from anyio.lowlevel import checkpoint
-from mcp.shared.memory import create_connected_server_and_client_session
-from mcp.types import TextContent
-from pydantic import Field, TypeAdapter
+from mcp.client import Client
+from mcp.types import CallToolResult, TextContent
+from pydantic import BaseModel
 
 import stt_mcp.server as server_module
 from stt_mcp.backend import AudioChunk, Backend
-from stt_mcp.job_contracts import (
-    CancelledJob,
-    CancellingJob,
-    CompletedJob,
-    FailedJob,
-    QueuedJob,
-    RunningJob,
-)
+from stt_mcp.job_contracts import TranscriptionJobStatus
 from stt_mcp.server import mcp
 from stt_mcp.service import TranscriptionResult
 
-if TYPE_CHECKING:
-    from mcp.client.session import ClientSession
-
 REFERENCE_MEDIA_PATH = Path(__file__).parent.parent / "assets" / "test-audio.mp3"
 REFERENCE_MEDIA_SHA256 = "dfb6ef4cc9ad03ba54e24026ab734a56bf7e3251751e634e88f6f384402bff45"
-type ConcreteJobStatus = (
-    QueuedJob | RunningJob | CancellingJob | CompletedJob | FailedJob | CancelledJob
-)
-JOB_STATUS_ADAPTER: TypeAdapter[ConcreteJobStatus] = TypeAdapter(
-    Annotated[ConcreteJobStatus, Field(discriminator="status")]
-)
+
+
+class JobEnvelope(BaseModel):
+    result: TranscriptionJobStatus
+
+
+class JobResponse(BaseModel):
+    structured_content: JobEnvelope
+
+
+class TranscriptionResponse(BaseModel):
+    structured_content: TranscriptionResult
 
 
 class ControlledEngine:
@@ -90,14 +86,14 @@ class ClosingEngine(ControlledEngine):
         self.closed.set()
 
 
-async def poll_terminal(session: ClientSession, job_id: str) -> ConcreteJobStatus:
+def job_status(response: CallToolResult) -> TranscriptionJobStatus:
+    assert response.is_error is False
+    return JobResponse.model_validate_json(response.model_dump_json()).structured_content.result
+
+
+async def poll_terminal(session: Client, job_id: str) -> TranscriptionJobStatus:
     while True:
-        response = await session.call_tool("get_transcription_status", {"job_id": job_id})
-        assert response.isError is False
-        assert response.structuredContent is not None
-        status = JOB_STATUS_ADAPTER.validate_json(
-            json.dumps(response.structuredContent["result"])
-        )
+        status = job_status(await session.call_tool("get_transcription_status", {"job_id": job_id}))
         if status.status in {"completed", "failed", "cancelled"}:
             return status
         await checkpoint()
@@ -130,7 +126,7 @@ def configured_media_path() -> Path:
 @pytest.mark.anyio
 async def test_mcp_schema_uses_supported_json_schema_formats() -> None:
     # Given / When
-    async with create_connected_server_and_client_session(
+    async with Client(
         mcp,
         raise_exceptions=True,
     ) as session:
@@ -138,7 +134,7 @@ async def test_mcp_schema_uses_supported_json_schema_formats() -> None:
 
     tool = next(item for item in result.tools if item.name == "transcribe")
     schema = json.dumps(
-        {"input": tool.inputSchema, "output": tool.outputSchema},
+        {"input": tool.input_schema, "output": tool.output_schema},
         sort_keys=True,
     )
 
@@ -149,7 +145,7 @@ async def test_mcp_schema_uses_supported_json_schema_formats() -> None:
 @pytest.mark.anyio
 async def test_mcp_lists_durable_transcription_job_tools() -> None:
     # Given / When
-    async with create_connected_server_and_client_session(
+    async with Client(
         mcp,
         raise_exceptions=True,
     ) as session:
@@ -180,7 +176,7 @@ async def test_mcp_durable_job_round_trip_and_conflict(
         "formats": ["txt"],
     }
 
-    async with create_connected_server_and_client_session(mcp, raise_exceptions=True) as session:
+    async with Client(mcp, raise_exceptions=True) as session:
         # When
         accepted = await session.call_tool("start_transcription", arguments)
         repeated = await session.call_tool("start_transcription", arguments)
@@ -191,13 +187,11 @@ async def test_mcp_durable_job_round_trip_and_conflict(
         )
 
     # Then
-    assert accepted.isError is False
-    assert repeated.isError is False
-    assert accepted.structuredContent is not None
-    assert "result" in accepted.structuredContent
+    assert job_status(accepted).status == "queued"
+    assert repeated.is_error is False
     assert completed.status == "completed"
     assert (tmp_path / "test-audio.txt").is_file()
-    assert conflict.isError is True
+    assert conflict.is_error is True
     conflict_content = conflict.content[0]
     assert isinstance(conflict_content, TextContent)
     assert "different inputs" in conflict_content.text
@@ -212,7 +206,7 @@ async def test_mcp_retains_failure_and_finishes_cancellation(
     engine = ControlledEngine()
     monkeypatch.setattr(server_module, "create_configured_engine", lambda: engine)
 
-    async with create_connected_server_and_client_session(mcp, raise_exceptions=True) as session:
+    async with Client(mcp, raise_exceptions=True) as session:
         engine.mode = "fail"
         failed_id = str(uuid4())
         failed_arguments = {
@@ -243,12 +237,47 @@ async def test_mcp_retains_failure_and_finishes_cancellation(
     # Then
     assert failed.status == "failed"
     assert failed.error.message == "controlled inference failure"
-    assert cancelling.structuredContent is not None
-    cancelling_status = JOB_STATUS_ADAPTER.validate_json(
-        json.dumps(cancelling.structuredContent["result"])
-    )
-    assert cancelling_status.status == "cancelling"
+    assert job_status(cancelling).status == "cancelling"
     assert cancelled.status == "cancelled"
+
+
+@pytest.mark.anyio
+async def test_mcp_shows_anticipated_failures_to_the_model() -> None:
+    async with Client(mcp, raise_exceptions=True) as session:
+        response = await session.call_tool("get_transcription_status", {"job_id": str(uuid4())})
+
+    assert response.is_error is True
+    content = response.content[0]
+    assert isinstance(content, TextContent)
+    assert "transcription job not found" in content.text
+
+
+@pytest.mark.anyio
+async def test_mcp_transcribe_reports_progress_for_every_chunk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(server_module, "create_configured_engine", ControlledEngine)
+    updates: list[tuple[float, float | None]] = []
+
+    async def record(progress: float, total: float | None, message: str | None) -> None:
+        assert message == "Transcribing audio chunks"
+        updates.append((progress, total))
+
+    async with Client(mcp, raise_exceptions=True) as session:
+        response = await session.call_tool(
+            "transcribe",
+            {
+                "source_path": str(REFERENCE_MEDIA_PATH),
+                "output_directory": str(tmp_path),
+                "formats": ["txt"],
+            },
+            progress_callback=record,
+        )
+
+    assert response.is_error is False
+    assert len(updates) > 1
+    assert updates == [(index, len(updates)) for index in range(1, len(updates) + 1)]
 
 
 @pytest.mark.anyio
@@ -268,11 +297,12 @@ async def test_mcp_lifespan_parent_cancellation_closes_active_engine(
 
     # When
     async with anyio.create_task_group() as tasks:
+
         async def use_server() -> None:
-            async with create_connected_server_and_client_session(
+            async with Client(
                 mcp,
                 raise_exceptions=True,
-                ) as session:
+            ) as session:
                 _ = await session.call_tool("start_transcription", arguments)
                 await engine.entered.wait()
                 engine.cleanup_release.set()
@@ -295,16 +325,17 @@ async def test_mcp_transcribes_configured_media(tmp_path: Path) -> None:
     }
 
     # When
-    async with create_connected_server_and_client_session(
+    async with Client(
         mcp,
         raise_exceptions=True,
     ) as session:
         result = await session.call_tool("transcribe", arguments)
 
     # Then
-    assert result.isError is False
-    assert result.structuredContent is not None
-    transcription = TranscriptionResult.model_validate(result.structuredContent)
+    assert result.is_error is False
+    transcription = TranscriptionResponse.model_validate_json(
+        result.model_dump_json()
+    ).structured_content
     assert transcription.document.backend in {Backend.GRANITE, Backend.PARAKEET}
     assert (tmp_path / f"{source.stem}.srt").is_file()
     assert (tmp_path / f"{source.stem}.vtt").is_file()

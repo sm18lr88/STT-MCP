@@ -8,19 +8,15 @@ from typing import Annotated
 
 import anyio
 import typer
-from rich.console import Console
 
 from stt_mcp.contracts import ArtifactFormat
 from stt_mcp.engine_factory import create_configured_engine
+from stt_mcp.errors import SttMcpError
 from stt_mcp.registration import (
     RegistrationClient,
     default_config_path,
-)
-from stt_mcp.registration import (
-    register_client as register_mcp_client,
-)
-from stt_mcp.registration import (
-    unregister_client as unregister_mcp_client,
+    register_client,
+    unregister_client,
 )
 from stt_mcp.server import main as run_server
 from stt_mcp.service import TranscriptionRequest, TranscriptionResult, TranscriptionService
@@ -28,7 +24,6 @@ from stt_mcp.setup_cli import setup_app
 
 app = typer.Typer(no_args_is_help=True)
 app.add_typer(setup_app, name="setup")
-console = Console()
 
 
 @app.command()
@@ -46,18 +41,17 @@ def transcribe(
 
     --word-timestamps adds forced-aligned word timings (Granite backend with aligner weights).
     """
-    destination = output_directory or source.parent
-    requested = tuple(formats) if formats is not None else tuple(ArtifactFormat)
+    source_path = source.resolve()
     request = TranscriptionRequest(
-        source_path=source.resolve(),
-        output_directory=destination.resolve(),
-        formats=requested,
+        source_path=source_path,
+        output_directory=(output_directory or source_path.parent).resolve(),
+        formats=tuple(formats or ArtifactFormat),
         word_timestamps=word_timestamps,
     )
     result = anyio.run(_transcribe, request)
-    console.print(result.document.text)
+    typer.echo(result.document.text)
     for artifact in result.artifacts:
-        console.print(f"{artifact.format.value}: {artifact.path}")
+        typer.echo(f"{artifact.format.value}: {artifact.path}")
 
 
 async def _transcribe(request: TranscriptionRequest) -> TranscriptionResult:
@@ -75,12 +69,8 @@ def register_command(
 ) -> None:
     """Register STT-MCP with a supported MCP client."""
     config_path = config.resolve() if config is not None else default_config_path(client)
-    register_mcp_client(
-        client=client,
-        config_path=config_path,
-        executable=Path(sys.executable).resolve(),
-    )
-    console.print(f"Registered STT-MCP with {client.value}: {config_path}")
+    register_client(client=client, config_path=config_path, executable=Path(sys.executable))
+    typer.echo(f"Registered STT-MCP with {client.value}: {config_path}")
 
 
 @app.command("unregister")
@@ -90,9 +80,9 @@ def unregister_command(
 ) -> None:
     """Remove STT-MCP's entry from a supported MCP client."""
     config_path = config.resolve() if config is not None else default_config_path(client)
-    removed = unregister_mcp_client(client=client, config_path=config_path)
+    removed = unregister_client(client=client, config_path=config_path)
     outcome = "Removed" if removed else "No registration found for"
-    console.print(f"{outcome} STT-MCP in {client.value}: {config_path}")
+    typer.echo(f"{outcome} STT-MCP in {client.value}: {config_path}")
 
 
 @app.command()
@@ -102,5 +92,9 @@ def serve() -> None:
 
 
 def main() -> None:
-    """Run the command-line application."""
-    app()
+    """Run the command-line application, reporting anticipated failures without a traceback."""
+    try:
+        app()
+    except SttMcpError as error:
+        typer.echo(f"error: {error}", err=True)
+        sys.exit(1)

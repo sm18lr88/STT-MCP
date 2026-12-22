@@ -25,19 +25,17 @@ def create_configured_engine(config_path: Path | None = None) -> SpeechEngine:
         config = load_runtime_config(path)
     except ConfigNotFoundError:
         config = RuntimeConfig(backend=Backend.GRANITE)
-    return create_engine(config)
+    return _create_engine(config)
 
 
-def create_engine(config: RuntimeConfig) -> SpeechEngine:
-    """Load only the provider selected by configuration."""
-    match config.backend:
-        case Backend.GRANITE:
-            from stt_mcp.runtime_policy import select_runtime
-            from stt_mcp.supervisor import WorkerSupervisor
+def _create_engine(config: RuntimeConfig) -> SpeechEngine:
+    """Import only the selected provider; configuration carries settings only for Parakeet."""
+    if config.parakeet is not None:
+        from stt_mcp.parakeet import ParakeetEngine
 
-            runtime = select_runtime(platform=sys.platform, machine=platform.machine())
-            return WorkerSupervisor(runtime)
-        case Backend.PARAKEET:
-            from stt_mcp.parakeet import ParakeetEngine
+        return ParakeetEngine(settings=config.parakeet)
+    from stt_mcp.runtime_policy import require_granite_host
+    from stt_mcp.supervisor import WorkerSupervisor
 
-            return ParakeetEngine(settings=config.required_parakeet_settings())
+    require_granite_host(platform=sys.platform, machine=platform.machine())
+    return WorkerSupervisor()

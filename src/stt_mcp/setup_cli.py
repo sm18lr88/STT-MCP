@@ -44,11 +44,7 @@ def configure_command(
         case Backend.GRANITE:
             config = RuntimeConfig(backend=backend)
         case Backend.PARAKEET:
-            if (
-                parakeet_executable is None
-                or parakeet_model is None
-                or parakeet_device is None
-            ):
+            if parakeet_executable is None or parakeet_model is None or parakeet_device is None:
                 message = (
                     "Parakeet requires --parakeet-executable, --parakeet-model, "
                     "and --parakeet-device"

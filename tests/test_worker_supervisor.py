@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING
 import pytest
 
 from stt_mcp.media import NormalizedChunk
-from stt_mcp.runtime_policy import select_runtime
-from stt_mcp.supervisor import WorkerFailureError, WorkerSupervisor
+from stt_mcp.supervisor import WorkerSupervisor
+from stt_mcp.worker_errors import WorkerFailureError
 from stt_mcp.worker_protocol import (
     ErrorEvent,
     ResultEvent,
@@ -27,7 +27,7 @@ async def test_transcribe_invalidates_worker_after_unexpected_event(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Given
-    supervisor = WorkerSupervisor(select_runtime(platform="win32", machine="AMD64"))
+    supervisor = WorkerSupervisor()
     invalidations: list[bool] = []
 
     async def fake_ensure_started(_supervisor: WorkerSupervisor) -> None:
@@ -64,7 +64,7 @@ async def test_transcribe_returns_matching_worker_result(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    supervisor = WorkerSupervisor(select_runtime(platform="win32", machine="AMD64"))
+    supervisor = WorkerSupervisor()
     commands: list[WorkerCommand] = []
 
     async def fake_ensure_started(_supervisor: WorkerSupervisor) -> None:
@@ -108,7 +108,7 @@ async def test_transcribe_propagates_worker_error(
     reusability: str,
     expected_invalidations: int,
 ) -> None:
-    supervisor = WorkerSupervisor(select_runtime(platform="win32", machine="AMD64"))
+    supervisor = WorkerSupervisor()
     commands: list[WorkerCommand] = []
     invalidations: list[bool] = []
 

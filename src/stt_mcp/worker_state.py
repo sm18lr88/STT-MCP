@@ -1,6 +1,7 @@
 """Typed state values shared by the Granite worker supervisor."""
 
 from dataclasses import dataclass
+from typing import IO
 from uuid import UUID
 
 from anyio.abc import ByteReceiveStream, Process
@@ -16,8 +17,8 @@ class PendingRequest:
 
 @dataclass(frozen=True, slots=True)
 class OpenWorker:
-    """Own a newly opened worker and its output streams."""
+    """Own a newly opened worker, its output stream, and its stderr file."""
 
     process: Process
     stdout: ByteReceiveStream
-    stderr: ByteReceiveStream
+    stderr: IO[bytes]

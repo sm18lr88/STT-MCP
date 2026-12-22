@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
-import sys
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast, override
 from uuid import uuid4
+
+from stt_mcp.errors import SttMcpError
+from stt_mcp.platform_support import user_directory
 
 if TYPE_CHECKING:
     from http.client import HTTPResponse
@@ -24,8 +26,8 @@ ALIGNER_DIRECTORY_ENVIRONMENT_VARIABLE: Final = "STT_MCP_ALIGNER_DIR"
 SETUP_HINT: Final = "run `uv run stt-mcp setup aligner` to download and verify it"
 
 
-@dataclass(frozen=True, slots=True)
-class AlignerAssetError(Exception):
+@dataclass(eq=False)
+class AlignerAssetError(SttMcpError):
     """Raised when the pinned aligner weights are missing or fail verification."""
 
     path: Path
@@ -36,25 +38,15 @@ class AlignerAssetError(Exception):
         return f"Word aligner weights {self.detail}: {self.path}; {SETUP_HINT}"
 
 
-def default_aligner_directory() -> Path:
-    """Return the per-user directory that holds the pinned aligner weights."""
-    if sys.platform == "win32":
-        root = _absolute_environment_path(
-            "LOCALAPPDATA",
-            fallback=Path.home() / "AppData" / "Local",
-        )
-    else:
-        root = _absolute_environment_path(
-            "XDG_DATA_HOME",
-            fallback=Path.home() / ".local" / "share",
-        )
-    return root / "stt-mcp" / "aligner"
-
-
 def aligner_directory() -> Path:
-    """Return the environment override or the default aligner directory."""
+    """Return the environment override or the per-user aligner directory."""
     configured = os.environ.get(ALIGNER_DIRECTORY_ENVIRONMENT_VARIABLE)
-    return Path(configured) if configured else default_aligner_directory()
+    if configured:
+        return Path(configured)
+    return (
+        user_directory(xdg_variable="XDG_DATA_HOME", posix_fallback=Path(".local/share"))
+        / "aligner"
+    )
 
 
 def verify_aligner_asset(directory: Path, *, expected_sha256: str = ALIGNER_MODEL_SHA256) -> Path:
@@ -97,11 +89,3 @@ def download_aligner_asset(
 def _sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def _absolute_environment_path(name: str, *, fallback: Path) -> Path:
-    configured = os.environ.get(name)
-    if not configured:
-        return fallback
-    candidate = Path(configured)
-    return candidate if candidate.is_absolute() else fallback

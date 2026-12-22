@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-import os
 import sys
 from dataclasses import dataclass
-from functools import singledispatchmethod
 from typing import TYPE_CHECKING, BinaryIO, ClassVar, final
 
 import torch
 
 from stt_mcp.aligner import WordAligner
 from stt_mcp.aligner_assets import AlignerAssetError, aligner_directory
-from stt_mcp.model import MODEL_ID, MODEL_REVISION, GraniteTranscriber, ModelContractError
+from stt_mcp.model import GraniteTranscriber, ModelContractError
+from stt_mcp.runtime_policy import MODEL_ID, MODEL_REVISION
 from stt_mcp.worker_protocol import (
     AlignmentRequest,
     ErrorEvent,
@@ -24,7 +23,7 @@ from stt_mcp.worker_protocol import (
     TranscribeCommand,
     WorkerCommand,
     WorkerErrorCode,
-    WorkerProtocolError,
+    WorkerEvent,
     decode_command,
     encode_message,
 )
@@ -75,74 +74,67 @@ class _WorkerSession:
             if not self._dispatch(decode_command(line)):
                 return
 
-    @singledispatchmethod
     def _dispatch(self, command: WorkerCommand) -> bool:
-        raise WorkerProtocolError(detail=f"unsupported command type: {type(command).__name__}")
-
-    @_dispatch.register
-    def dispatch_initialize(self, command: InitializeCommand) -> bool:
-        return self._initialize(command)
-
-    @_dispatch.register
-    def dispatch_transcribe(self, command: TranscribeCommand) -> bool:
-        return self._transcribe(command)
-
-    @_dispatch.register
-    def dispatch_shutdown(self, _command: ShutdownCommand) -> bool:
-        self._emit(ShutdownCompleteEvent())
-        return False
+        """Handle one command and report whether the worker can accept another."""
+        match command:
+            case InitializeCommand():
+                return self._initialize(command)
+            case TranscribeCommand():
+                return self._transcribe(command)
+            case ShutdownCommand():
+                self._emit(ShutdownCompleteEvent())
+                return False
 
     def _initialize(self, command: InitializeCommand) -> bool:
         if command.model.model_id != MODEL_ID or command.model.revision != MODEL_REVISION:
-            self._emit(
-                ErrorEvent(
-                    code=WorkerErrorCode.INITIALIZATION_FAILED,
-                    message="worker model identity is not pinned",
-                    worker_reusable=False,
-                )
-            )
-            return False
+            return self._reject_initialization("worker model identity is not pinned")
         try:
             self._transcriber = GraniteTranscriber.load(
                 device=command.runtime.device,
-                attention=command.runtime.attention,
             )
         except (OSError, RuntimeError, ValueError, ModelContractError) as error:
-            self._emit(
-                ErrorEvent(
-                    code=WorkerErrorCode.INITIALIZATION_FAILED,
-                    message=str(error),
-                    worker_reusable=False,
-                )
-            )
-            return False
+            return self._reject_initialization(str(error))
         self._device = command.runtime.device
+        self._emit(ReadyEvent())
+        return True
+
+    def _reject_initialization(self, message: str) -> bool:
         self._emit(
-            ReadyEvent(
-                worker_pid=os.getpid(),
-                model=command.model,
-                runtime=command.runtime,
+            ErrorEvent(
+                code=WorkerErrorCode.INITIALIZATION_FAILED,
+                message=message,
+                worker_reusable=False,
             )
         )
-        return True
+        return False
 
     def _transcribe(self, command: TranscribeCommand) -> bool:
         transcriber = self._transcriber
         if transcriber is None:
+            return self._reject_initialization("worker is not initialized")
+        result = _guarded(lambda: _ChunkOutput(text=transcriber.transcribe(command.audio_path)))
+        if isinstance(result, _ChunkOutput) and command.alignment is not None:
+            result = self._aligned(result.text, command.alignment)
+        if isinstance(result, _TranscriptionFailure):
             self._emit(
                 ErrorEvent(
                     request_id=command.request_id,
                     chunk_index=command.chunk_index,
-                    code=WorkerErrorCode.INITIALIZATION_FAILED,
-                    message="worker is not initialized",
-                    worker_reusable=False,
+                    code=result.code,
+                    message=str(result.error),
+                    worker_reusable=result.worker_reusable,
                 )
             )
-            return False
-        result = _guarded(lambda: _ChunkOutput(text=transcriber.transcribe(command.audio_path)))
-        if isinstance(result, _ChunkOutput) and command.alignment is not None:
-            result = self._aligned(result.text, command.alignment)
-        return self._emit_transcription_result(result, command)
+            return result.worker_reusable
+        self._emit(
+            ResultEvent(
+                request_id=command.request_id,
+                chunk_index=command.chunk_index,
+                text=result.text,
+                words=result.words,
+            )
+        )
+        return True
 
     def _aligned(
         self, text: str, request: AlignmentRequest
@@ -163,52 +155,7 @@ class _WorkerSession:
             self._aligner = WordAligner.load(directory=aligner_directory(), device=self._device)
         return self._aligner
 
-    @singledispatchmethod
-    def _emit_transcription_result(
-        self,
-        result: _ChunkOutput | _TranscriptionFailure,
-        _command: TranscribeCommand,
-    ) -> bool:
-        detail = f"unsupported transcription result: {type(result).__name__}"
-        raise WorkerProtocolError(detail=detail)
-
-    @_emit_transcription_result.register
-    def emit_output(self, output: _ChunkOutput, command: TranscribeCommand) -> bool:
-        self._emit(
-            ResultEvent(
-                request_id=command.request_id,
-                chunk_index=command.chunk_index,
-                text=output.text,
-                words=output.words,
-            )
-        )
-        return True
-
-    @_emit_transcription_result.register
-    def emit_transcription_failure(
-        self,
-        failure: _TranscriptionFailure,
-        command: TranscribeCommand,
-    ) -> bool:
-        self._emit_failure(command, failure)
-        return failure.worker_reusable
-
-    def _emit_failure(
-        self,
-        command: TranscribeCommand,
-        failure: _TranscriptionFailure,
-    ) -> None:
-        self._emit(
-            ErrorEvent(
-                request_id=command.request_id,
-                chunk_index=command.chunk_index,
-                code=failure.code,
-                message=str(failure.error),
-                worker_reusable=failure.worker_reusable,
-            )
-        )
-
-    def _emit(self, event: ReadyEvent | ResultEvent | ErrorEvent | ShutdownCompleteEvent) -> None:
+    def _emit(self, event: WorkerEvent) -> None:
         _ = self._output_stream.write(encode_message(event))
         self._output_stream.flush()
 

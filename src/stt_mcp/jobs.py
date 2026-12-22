@@ -55,7 +55,7 @@ class _JobRecord:
 
 @final
 class TranscriptionJobManager:
-    """Own transcription jobs for the FastMCP process lifespan."""
+    """Own transcription jobs for the MCP server's lifespan."""
 
     def __init__(self, service: JobTranscriber, task_group: TaskGroup) -> None:
         self._service = service
@@ -103,7 +103,7 @@ class TranscriptionJobManager:
         record = self._jobs.get(job_id)
         if record is None:
             raise JobNotFoundError(job_id=job_id)
-        match record.status:  # noqa: MATCH_OK - all six status variants are handled
+        match record.status:
             case QueuedJob(created_at=created_at, progress=progress):
                 started_at = None
             case RunningJob(created_at=created_at, started_at=started_at, progress=progress):
@@ -128,8 +128,12 @@ class TranscriptionJobManager:
         await record.done.wait()
         return record.status
 
-    async def transcribe(self, request: TranscriptionRequest) -> TranscriptionResult:
-        """Run the compatibility synchronous API through shared admission."""
+    async def transcribe(
+        self,
+        request: TranscriptionRequest,
+        progress: ProgressReporter | None = None,
+    ) -> TranscriptionResult:
+        """Run one transcription to completion through the same admission as jobs."""
         if not self._accepting or self._sync_active or self._active_job_id is not None:
             raise TranscriptionBusyError
         self._sync_active = True
@@ -138,7 +142,7 @@ class TranscriptionJobManager:
         self._sync_cancel_scope = scope
         try:
             with scope:
-                return await self._service.transcribe(request)
+                return await self._service.transcribe(request, progress)
             raise anyio.get_cancelled_exc_class()
         finally:
             self._sync_cancel_scope = None
@@ -189,7 +193,7 @@ class TranscriptionJobManager:
             except anyio.get_cancelled_exc_class():
                 self._finish_cancelled(job_id, record, started_at=started_at)
                 raise
-            except Exception as error:  # noqa: BROAD_EXCEPT_OK
+            except Exception as error:
                 progress = record.status.progress
                 record.status = FailedJob(
                     job_id=str(job_id),

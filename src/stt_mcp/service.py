@@ -19,7 +19,7 @@ from stt_mcp.contracts import (
     TranscriptDocument,
     TranscriptSegment,
 )
-from stt_mcp.media import NormalizedChunk, normalize_full_audio, normalize_media
+from stt_mcp.media import NormalizedChunk, normalize_media
 from stt_mcp.word_engine import (
     AlignmentWindow,
     WordTimestampEngine,
@@ -98,23 +98,15 @@ class TranscriptionService:
         await self._engine.start()
         await _report(progress, "normalizing", 0, None, "Normalizing source media")
         with TemporaryDirectory(prefix="stt-mcp-") as temporary_directory:
-            workspace = Path(temporary_directory)
-            chunks = await normalize_media(
+            audio = await normalize_media(
                 source_path=request.source_path,
-                output_directory=workspace,
+                output_directory=Path(temporary_directory),
             )
-            alignment_audio = (
-                await normalize_full_audio(
-                    source_path=request.source_path,
-                    output_path=workspace / "alignment-source.wav",
-                )
-                if word_engine is not None
-                else None
-            )
+            chunks = audio.chunks
             segment_list: list[TranscriptSegment] = []
             await _report(progress, "transcribing", 0, len(chunks), "Transcribing audio chunks")
             for chunk in chunks:
-                segment_list.append(await self._segment(chunk, word_engine, alignment_audio))
+                segment_list.append(await self._segment(chunk, word_engine, audio.path))
                 await _report(
                     progress,
                     "transcribing",
@@ -158,9 +150,9 @@ class TranscriptionService:
         self,
         chunk: NormalizedChunk,
         word_engine: WordTimestampEngine | None,
-        alignment_audio: Path | None,
+        source_audio: Path,
     ) -> TranscriptSegment:
-        if word_engine is None or alignment_audio is None:
+        if word_engine is None:
             return TranscriptSegment(
                 index=chunk.index,
                 start_seconds=chunk.start_seconds,
@@ -168,7 +160,7 @@ class TranscriptionService:
                 text=await self._engine.transcribe(chunk),
             )
         window = AlignmentWindow(
-            audio_path=alignment_audio,
+            audio_path=source_audio,
             start_seconds=chunk.start_seconds,
             end_seconds=chunk.end_seconds,
         )

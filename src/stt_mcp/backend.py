@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 from enum import StrEnum, unique
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, override
+
+from stt_mcp.errors import SttMcpError
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
-class TranscriptionBusyError(RuntimeError):
+class TranscriptionBusyError(SttMcpError):
     """Raised when another transcription owns the service."""
+
+    @override
+    def __str__(self) -> str:
+        return "STT-MCP is busy with another transcription; try again when it finishes"
 
 
 @unique

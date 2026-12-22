@@ -7,8 +7,8 @@ from uuid import UUID
 import pytest
 import torch
 
-from stt_mcp.model import MODEL_ID, MODEL_REVISION, GraniteTranscriber, ModelContractError
-from stt_mcp.runtime_policy import AttentionImplementation
+from stt_mcp.model import GraniteTranscriber, ModelContractError
+from stt_mcp.runtime_policy import MODEL_ID, MODEL_REVISION
 from stt_mcp.worker import run_worker
 from stt_mcp.worker_protocol import (
     ErrorEvent,
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
 INITIALIZE_COMMAND = InitializeCommand(
     model=ModelSpec(model_id=MODEL_ID, revision=MODEL_REVISION),
-    runtime=RuntimeSpec(device="cuda", attention=AttentionImplementation.SDPA),
+    runtime=RuntimeSpec(device="cuda"),
 )
 
 
@@ -69,7 +69,7 @@ def test_worker_rejects_transcription_before_initialization(tmp_path: Path) -> N
 def test_worker_rejects_unpinned_model_identity() -> None:
     command = InitializeCommand(
         model=ModelSpec(model_id="untrusted/model", revision=MODEL_REVISION),
-        runtime=RuntimeSpec(device="cuda", attention=AttentionImplementation.SDPA),
+        runtime=RuntimeSpec(device="cuda"),
     )
     output_stream = BytesIO()
 
@@ -82,8 +82,8 @@ def test_worker_rejects_unpinned_model_identity() -> None:
 
 
 def test_worker_reports_model_loading_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail_load(*, device: str, attention: AttentionImplementation) -> GraniteTranscriber:
-        message = f"failed on {device} with {attention}"
+    def fail_load(*, device: str) -> GraniteTranscriber:
+        message = f"failed on {device}"
         raise RuntimeError(message)
 
     monkeypatch.setattr(GraniteTranscriber, "load", staticmethod(fail_load))
@@ -104,9 +104,8 @@ def test_worker_transcribes_after_initialization(
 ) -> None:
     transcriber = object.__new__(GraniteTranscriber)
 
-    def fake_load(*, device: str, attention: AttentionImplementation) -> GraniteTranscriber:
+    def fake_load(*, device: str) -> GraniteTranscriber:
         assert device == "cuda"
-        assert attention is AttentionImplementation.SDPA
         return transcriber
 
     def fake_transcribe(_transcriber: GraniteTranscriber, audio_path: Path) -> str:
@@ -156,9 +155,8 @@ def test_worker_classifies_transcription_failures(
 ) -> None:
     transcriber = object.__new__(GraniteTranscriber)
 
-    def fake_load(*, device: str, attention: AttentionImplementation) -> GraniteTranscriber:
+    def fake_load(*, device: str) -> GraniteTranscriber:
         assert device == "cuda"
-        assert attention is AttentionImplementation.SDPA
         return transcriber
 
     def fail_transcribe(_transcriber: GraniteTranscriber, audio_path: Path) -> str:

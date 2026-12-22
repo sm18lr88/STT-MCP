@@ -1,6 +1,6 @@
 # STT-MCP
 
-Let your AI agents understand audio files, and audio within video. Normalizes audio with FFMPEG -> translates -> cleans up after itself.
+Let your AI agents understand audio files, and audio within video. Normalizes audio with FFmpeg -> transcribes -> cleans up after itself.
 
 Which backend runs depends on your hardware: Parakeet or Granite. Your agent will help you choose.
 The selection is persisted for both the CLI and MCP server.
@@ -24,8 +24,9 @@ The selection is persisted for both the CLI and MCP server.
 | Parakeet | CPU-only Windows/Linux, Intel Mac, and Apple Silicon | Pinned `parakeet.cpp` v0.4.0 plus a local multilingual GGUF |
 | Granite  | Highest-quality verified CUDA path                   | Pinned IBM Granite Speech model on exactly one NVIDIA GPU   |
 
-Windows x86-64 is verified with Parakeet CPU and Granite CUDA SDPA. Linux, WSL2, Intel macOS, and
-Apple Silicon paths are implemented but remain runtime-unverified. Containers are unsupported.
+Windows x86-64 is verified with Parakeet CPU and Granite CUDA. Granite CUDA is also verified on Linux
+x86-64 in an Ubuntu 24.04 container under Docker Desktop. Bare-metal Linux, Parakeet on Linux, Intel
+macOS, and Apple Silicon are implemented but remain runtime-unverified.
 
 ## Installation
 
@@ -41,7 +42,7 @@ The agent must pause for your backend confirmation before it installs backend-sp
 you prefer a manual installation, follow the same runbook directly. Before you continue, install:
 
 - [uv](https://docs.astral.sh/uv/) with managed CPython 3.13;
-- `ffmpeg` and `ffprobe` on `PATH`;
+- `ffmpeg` on `PATH`;
 - enough storage for the selected runtime and model.
 
 Dependency and model installation also require network access. Prepare the project and inspect the
@@ -51,7 +52,6 @@ machine:
 uv --version
 uv python install 3.13
 ffmpeg -version
-ffprobe -version
 uv sync --python 3.13 --locked
 uv run stt-mcp setup inspect
 ```
@@ -96,8 +96,8 @@ Choose formats and an output directory:
 uv run stt-mcp transcribe "/path/to/media.mp4" --output "/path/to/transcripts" --format json --format srt
 ```
 
-JSON output includes the effective `backend`. Subtitle timing is coarse 30-second source-window
-timing, so both backends behave the same way.
+JSON output includes the effective `backend`. Audio is cut at pauses into windows of at most 30
+seconds, and subtitle timing is that coarse window timing on both backends.
 
 ### Word timestamps (Granite only, opt-in)
 
@@ -120,6 +120,7 @@ option with a typed error instead of inventing word times.
 Register a supported client, then restart it:
 
 ```console
+uv run stt-mcp register omo
 uv run stt-mcp register opencode
 uv run stt-mcp register claude-desktop
 ```
@@ -129,6 +130,9 @@ Other stdio clients can launch the installed Python environment with:
 ```text
 -m stt_mcp.server
 ```
+
+Clients that start servers with a reduced environment must pass `HF_HOME` or `HF_HUB_CACHE` when the
+model cache is not in its default location. `register omo` does this automatically.
 
 The server exposes:
 
@@ -163,10 +167,12 @@ during the server process lifetime.
 
 - One backend is selected and latched for the MCP process.
 - One transcription runs at a time; concurrent requests fail immediately as busy.
-- Explicit Granite remains fail-closed under its CUDA/NVML safety policy.
+- Explicit Granite remains fail-closed under its CUDA/NVML safety policy, and the worker refuses to
+  start unless every model weight is on CUDA.
 - Cancellation closes the active Parakeet process or invalidates the Granite worker.
 - Artifacts are atomically published, so failed requests do not leave partial output.
-- Runtime code never downloads Parakeet assets or the word-aligner weights.
+- Runtime code never downloads the Granite model, Parakeet assets, or the word-aligner weights.
+- `transcribe` reports progress after each audio chunk for clients that show it or extend timeouts.
 - Granite loads only when selected; Parakeet-only imports do not load Torch, Transformers, or NVML.
 
 ## Contributor and backend verification
@@ -177,6 +183,7 @@ The authoritative verification and real-acceptance sequence is in
 ```console
 uv sync --python 3.13 --locked --extra granite
 uv run ruff check .
+uv run ruff format --check .
 uv run basedpyright
 uv run ty check src tests
 uv run mypy
@@ -231,6 +238,7 @@ their separate upstream license and attribution requirements, described in
 ## Uninstall
 
 ```console
+uv run stt-mcp unregister omo
 uv run stt-mcp unregister opencode
 uv run stt-mcp unregister claude-desktop
 ```

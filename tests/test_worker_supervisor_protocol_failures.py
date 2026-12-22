@@ -6,8 +6,8 @@ import anyio
 import pytest
 
 from stt_mcp.media import NormalizedChunk
-from stt_mcp.runtime_policy import select_runtime
-from stt_mcp.supervisor import WorkerFailureError, WorkerSupervisor
+from stt_mcp.supervisor import WorkerSupervisor
+from stt_mcp.worker_errors import WorkerFailureError
 from stt_mcp.worker_protocol import WorkerCommand, WorkerProtocolError
 
 if TYPE_CHECKING:
@@ -86,7 +86,7 @@ async def test_start_normalizes_communication_failure(
     monkeypatch: pytest.MonkeyPatch,
     communication_error: type[anyio.BrokenResourceError] | WorkerProtocolError,
 ) -> None:
-    supervisor = WorkerSupervisor(select_runtime(platform="win32", machine="AMD64"))
+    supervisor = WorkerSupervisor()
     process = FakeProcess()
 
     async def fail_start(_supervisor: WorkerSupervisor) -> None:
@@ -110,7 +110,7 @@ async def test_transcribe_invalidates_worker_after_oversized_event(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    supervisor = WorkerSupervisor(select_runtime(platform="win32", machine="AMD64"))
+    supervisor = WorkerSupervisor()
     process = FakeProcess()
 
     async def fake_ensure_started(_supervisor: WorkerSupervisor) -> None:
@@ -137,7 +137,7 @@ async def test_closed_worker_diagnostic_cancellation_finishes_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    supervisor = WorkerSupervisor(select_runtime(platform="win32", machine="AMD64"))
+    supervisor = WorkerSupervisor()
     wait_started = anyio.Event()
     process = BlockingDiagnosticProcess(wait_started)
 

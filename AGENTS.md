@@ -10,10 +10,10 @@ That runbook is the authoritative agent procedure for:
 
 - hardware inspection, AI recommendation, user confirmation, and persisted backend selection;
 - Parakeet CPU/Metal and Granite CUDA setup on each documented platform;
-- NVIDIA driver, CUDA 12.8, VRAM, FFmpeg, Python 3.13, and `uv` checks when applicable;
+- NVIDIA driver, CUDA 13.2, VRAM, FFmpeg, Python 3.13, and `uv` checks when applicable;
 - downloading exact pinned Parakeet or Granite assets, verifying checksums, and reviewing trust and
   license boundaries;
-- running static gates, CLI transcription, and the opt-in real FastMCP acceptance test;
+- running static gates, CLI transcription, and the opt-in real MCP acceptance test;
 - registering, unregistering, and cleaning up MCP clients safely.
 
 The setup agent must show the hardware recommendation, ask the user to confirm or choose a

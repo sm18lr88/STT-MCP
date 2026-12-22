@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, override
 
+from stt_mcp.errors import SttMcpError
+
 if TYPE_CHECKING:
     from uuid import UUID
 
@@ -27,8 +29,8 @@ class JobTranscriber(Protocol):
         ...
 
 
-@dataclass(frozen=True, slots=True)
-class JobNotFoundError(Exception):
+@dataclass(eq=False)
+class JobNotFoundError(SttMcpError):
     """Raised when a retained transcription job cannot be found."""
 
     job_id: UUID
@@ -38,8 +40,8 @@ class JobNotFoundError(Exception):
         return f"transcription job not found: {self.job_id}"
 
 
-@dataclass(frozen=True, slots=True)
-class JobConflictError(Exception):
+@dataclass(eq=False)
+class JobConflictError(SttMcpError):
     """Raised when one job ID is reused with different inputs."""
 
     job_id: UUID

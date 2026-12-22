@@ -6,15 +6,16 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, override
 
 from stt_mcp.contracts import ArtifactFormat, ArtifactRecord, TranscriptDocument
+from stt_mcp.errors import SttMcpError
 from stt_mcp.transcript import render_transcript
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
-@dataclass(frozen=True, slots=True)
-class ArtifactPublishError(Exception):
-    """Raised when a complete staged artifact cannot be published."""
+@dataclass(eq=False)
+class ArtifactPublishError(SttMcpError):
+    """Raised when the output directory or a staged artifact cannot be written."""
 
     path: Path
     detail: str
@@ -31,7 +32,10 @@ def publish_artifacts(
     output_directory: Path,
 ) -> tuple[ArtifactRecord, ...]:
     """Publish requested artifacts with atomic replacement per file."""
-    output_directory.mkdir(parents=True, exist_ok=True)
+    try:
+        output_directory.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise ArtifactPublishError(path=output_directory, detail=str(error)) from error
     records: list[ArtifactRecord] = []
     seen: set[ArtifactFormat] = set()
 

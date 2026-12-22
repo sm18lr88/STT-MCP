@@ -9,7 +9,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from stt_mcp.contracts import TranscriptWord
-from stt_mcp.runtime_policy import AttentionImplementation
+from stt_mcp.errors import SttMcpError
 
 MAX_LINE_BYTES: Final = 1_048_576
 
@@ -35,8 +35,7 @@ class RuntimeSpec(BaseModel):
 
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
 
-    device: str
-    attention: AttentionImplementation
+    device: Literal["cuda"]
 
 
 class InitializeCommand(_WireModel):
@@ -74,12 +73,9 @@ class ShutdownCommand(_WireModel):
 
 
 class ReadyEvent(_WireModel):
-    """Confirm loaded model and effective runtime."""
+    """Confirm that the pinned model is loaded with every weight on CUDA."""
 
     type: Literal["ready"] = "ready"
-    worker_pid: int
-    model: ModelSpec
-    runtime: RuntimeSpec
 
 
 class ResultEvent(_WireModel):
@@ -131,8 +127,8 @@ EVENT_ADAPTER: Final[TypeAdapter[WorkerEvent]] = TypeAdapter(
 )
 
 
-@dataclass(frozen=True, slots=True)
-class WorkerProtocolError(Exception):
+@dataclass(eq=False)
+class WorkerProtocolError(SttMcpError):
     """Raised when worker traffic violates the wire contract."""
 
     detail: str
@@ -142,7 +138,6 @@ class WorkerProtocolError(Exception):
         return self.detail
 
 
-@dataclass(frozen=True, slots=True)
 class ProtocolLineTooLargeError(WorkerProtocolError):
     """Raised when one worker message exceeds the bounded line size."""
 

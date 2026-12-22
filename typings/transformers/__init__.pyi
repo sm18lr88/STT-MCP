@@ -1,9 +1,11 @@
+from collections.abc import Iterator
 from typing import Self, TypedDict
 
 from torch import Tensor, dtype
 
 class PreTrainedModel:
     def eval(self) -> Self: ...
+    def parameters(self) -> Iterator[Tensor]: ...
 
 class _GraniteInputs(TypedDict):
     input_features: Tensor
@@ -24,6 +26,7 @@ class AutoModel:
         attn_implementation: str,
         device_map: str,
         dtype: dtype,
+        use_kernels: bool,
     ) -> PreTrainedModel: ...
 
 class AutoProcessor:

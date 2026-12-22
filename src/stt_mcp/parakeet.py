@@ -10,6 +10,8 @@ import anyio
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from stt_mcp.backend import AudioChunk, Backend, ParakeetDevice
+from stt_mcp.errors import SttMcpError
+from stt_mcp.platform_support import HIDDEN_WINDOW_FLAGS
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -17,8 +19,8 @@ if TYPE_CHECKING:
     from stt_mcp.configuration import ParakeetSettings
 
 
-@dataclass(frozen=True, slots=True)
-class ParakeetAssetNotFoundError(Exception):
+@dataclass(eq=False)
+class ParakeetAssetNotFoundError(SttMcpError):
     """Raised when the configured executable or model is absent."""
 
     path: Path
@@ -28,8 +30,20 @@ class ParakeetAssetNotFoundError(Exception):
         return f"Required Parakeet asset not found: {self.path}"
 
 
-@dataclass(frozen=True, slots=True)
-class ParakeetProcessError(Exception):
+@dataclass(eq=False)
+class ParakeetLaunchError(SttMcpError):
+    """Raised when the operating system cannot run the configured executable."""
+
+    executable: Path
+    detail: str
+
+    @override
+    def __str__(self) -> str:
+        return f"could not launch Parakeet executable {self.executable}: {self.detail}"
+
+
+@dataclass(eq=False)
+class ParakeetProcessError(SttMcpError):
     """Raised when parakeet.cpp exits unsuccessfully."""
 
     returncode: int
@@ -40,8 +54,8 @@ class ParakeetProcessError(Exception):
         return f"parakeet.cpp exited with code {self.returncode}: {self.stderr}"
 
 
-@dataclass(frozen=True, slots=True)
-class ParakeetOutputError(Exception):
+@dataclass(eq=False)
+class ParakeetOutputError(SttMcpError):
     """Raised when parakeet.cpp emits invalid JSON."""
 
     detail: str
@@ -89,22 +103,28 @@ class ParakeetEngine:
         await self.start()
         environment = dict(os.environ)
         environment["PARAKEET_DEVICE"] = _device_name(self._settings.device)
-        completed = await anyio.run_process(
-            [
-                str(self._settings.executable),
-                *self._executable_arguments,
-                "transcribe",
-                "--model",
-                str(self._settings.model),
-                "--input",
-                str(chunk.path),
-                "--decoder",
-                "tdt",
-                "--json",
-            ],
-            check=False,
-            env=environment,
-        )
+        try:
+            completed = await anyio.run_process(
+                [
+                    str(self._settings.executable),
+                    *self._executable_arguments,
+                    "transcribe",
+                    "--model",
+                    str(self._settings.model),
+                    "--input",
+                    str(chunk.path),
+                    "--decoder",
+                    "tdt",
+                    "--json",
+                ],
+                check=False,
+                env=environment,
+                creationflags=HIDDEN_WINDOW_FLAGS,
+            )
+        except OSError as error:
+            raise ParakeetLaunchError(
+                executable=self._settings.executable, detail=str(error)
+            ) from error
         stderr = (completed.stderr or b"").decode("utf-8", errors="replace").strip()
         if completed.returncode != 0:
             raise ParakeetProcessError(

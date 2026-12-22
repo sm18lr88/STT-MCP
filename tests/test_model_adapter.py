@@ -5,11 +5,15 @@ from array import array
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import pytest
 import torch
+import transformers
 
-from stt_mcp.model import GraniteInputs, GraniteTranscriber
+from stt_mcp.model import GraniteInputs, GraniteTranscriber, ModelContractError
+from stt_mcp.runtime_policy import MODEL_REVISION
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
 
@@ -23,6 +27,22 @@ class _Model:
         assert input_features.shape == (1, 16_000)
         assert attention_mask.shape == (1, 16_000)
         return _Output(preds=[torch.tensor([1, 2])])
+
+
+@dataclass(frozen=True, slots=True)
+class _Weight:
+    device: torch.device
+
+
+@dataclass(frozen=True, slots=True)
+class _PlacedModel(_Model):
+    devices: tuple[str, ...] = ("cpu",)
+
+    def eval(self) -> _PlacedModel:
+        return self
+
+    def parameters(self) -> Iterator[_Weight]:
+        return (_Weight(torch.device(device)) for device in self.devices)
 
 
 class _Processor:
@@ -54,6 +74,53 @@ class _ShortAudioModel:
         assert input_features.shape == (1, 320)
         assert attention_mask.shape == (1, 320)
         return _Output(preds=[torch.tensor([1])])
+
+
+def test_load_runs_only_the_pinned_revision_without_hub_kernels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested: list[dict[str, object]] = []
+
+    def record(*_arguments: object, **options: object) -> _PlacedModel:
+        requested.append(options)
+        return _PlacedModel()
+
+    monkeypatch.setattr(transformers.AutoModel, "from_pretrained", record)
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", record)
+
+    with pytest.raises(ModelContractError):
+        _ = GraniteTranscriber.load(device="cuda")
+
+    assert [options["revision"] for options in requested] == [MODEL_REVISION, MODEL_REVISION]
+    assert requested[0]["use_kernels"] is False
+    assert requested[0]["attn_implementation"] == "sdpa"
+
+
+@pytest.mark.parametrize("devices", [("cpu",), ("cuda", "cpu")])
+def test_load_refuses_a_model_that_is_not_entirely_on_cuda(
+    devices: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def load(*_arguments: object, **_options: object) -> _PlacedModel:
+        return _PlacedModel(devices)
+
+    monkeypatch.setattr(transformers.AutoModel, "from_pretrained", load)
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", load)
+
+    with pytest.raises(ModelContractError, match=r"entirely on CUDA.*cpu"):
+        _ = GraniteTranscriber.load(device="cuda")
+
+
+def test_load_names_the_download_command_when_the_model_is_not_cached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing(*_arguments: object, **_options: object) -> _PlacedModel:
+        message = "not cached"
+        raise OSError(message)
+
+    monkeypatch.setattr(transformers.AutoModel, "from_pretrained", missing)
+
+    with pytest.raises(ModelContractError, match="hf download"):
+        _ = GraniteTranscriber.load(device="cuda")
 
 
 def test_transcribe_decodes_normalized_mono_waveform(tmp_path: Path) -> None:

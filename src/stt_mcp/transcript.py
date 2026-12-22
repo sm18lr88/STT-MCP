@@ -1,10 +1,8 @@
-"""Source-window planning and transcript rendering."""
+"""Transcript artifact rendering."""
 
 from __future__ import annotations
 
 import json
-import math
-from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -19,7 +17,6 @@ from stt_mcp.contracts import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-WINDOW_SECONDS: Final = 30.0
 TIMING_NOTES: Final[Mapping[TimingQuality, str]] = MappingProxyType(
     {
         TimingQuality.COARSE_SOURCE_WINDOW: (
@@ -28,28 +25,6 @@ TIMING_NOTES: Final[Mapping[TimingQuality, str]] = MappingProxyType(
         TimingQuality.WORD: "Timing comes from forced word alignment of the source audio.",
     }
 )
-
-
-@dataclass(frozen=True, slots=True)
-class SourceWindow:
-    """A coarse source-time interval sent to the speech model."""
-
-    index: int
-    start_seconds: float
-    end_seconds: float
-
-
-def plan_source_windows(*, duration_seconds: float) -> tuple[SourceWindow, ...]:
-    """Split media duration into fixed 30-second source windows."""
-    count = math.ceil(duration_seconds / WINDOW_SECONDS)
-    return tuple(
-        SourceWindow(
-            index=index,
-            start_seconds=index * WINDOW_SECONDS,
-            end_seconds=min((index + 1) * WINDOW_SECONDS, duration_seconds),
-        )
-        for index in range(count)
-    )
 
 
 def render_transcript(document: TranscriptDocument, artifact_format: ArtifactFormat) -> str:

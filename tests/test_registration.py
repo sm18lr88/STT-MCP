@@ -79,6 +79,66 @@ def test_register_claude_desktop_uses_stdio_module_command(tmp_path: Path) -> No
     }
 
 
+def test_register_omo_forwards_only_configured_asset_locations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path = tmp_path / "mcp.json"
+    executable = tmp_path / "python.exe"
+    for name in (
+        "STT_MCP_CONFIG",
+        "STT_MCP_ALIGNER_DIR",
+        "HF_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    monkeypatch.setenv("HF_TOKEN", "secret")
+
+    register_client(client=RegistrationClient.OMO, config_path=config_path, executable=executable)
+
+    assert JSON_OBJECT_ADAPTER.validate_json(config_path.read_bytes()) == {
+        "mcpServers": {
+            "stt-mcp": {
+                "type": "stdio",
+                "command": str(executable),
+                "args": ["-m", "stt_mcp.server"],
+                "env": {
+                    "HF_HUB_CACHE": str(tmp_path / "hub"),
+                    "XDG_DATA_HOME": str(tmp_path / "data"),
+                },
+                "connectTimeoutMs": 60_000,
+                "requestTimeoutMs": 3_600_000,
+            }
+        }
+    }
+
+
+def test_omo_default_path_follows_the_agent_directory_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMO_CODING_AGENT_DIR", str(tmp_path))
+    assert default_config_path(RegistrationClient.OMO) == tmp_path / "mcp.json"
+
+    monkeypatch.delenv("OMO_CODING_AGENT_DIR")
+    assert default_config_path(RegistrationClient.OMO) == Path.home() / ".omo/agent/mcp.json"
+
+
+def test_register_reports_an_unreadable_configuration_and_leaves_it_alone(tmp_path: Path) -> None:
+    config_path = tmp_path / "opencode.json"
+    _ = config_path.write_text("{ not json", encoding="utf-8")
+
+    with pytest.raises(ClientConfigError, match="could not update"):
+        register_client(
+            client=RegistrationClient.OPENCODE,
+            config_path=config_path,
+            executable=tmp_path / "python",
+        )
+
+    assert config_path.read_text(encoding="utf-8") == "{ not json"
+
+
 def test_opencode_default_path_honors_xdg_config_home(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
